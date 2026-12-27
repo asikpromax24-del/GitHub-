@@ -223,6 +223,7 @@ function repoInlineActions(shortName) {
         { text: "🧪 Live Test", callback_data: "act:test:" + shortName },
         { text: "📦 Unzip Repo ZIP", callback_data: "act:unzip:" + shortName },
       ],
+      [{ text: "🗑️ Delete Files", callback_data: "act:delmenu:" + shortName }],
     ],
   };
 }
@@ -1811,6 +1812,73 @@ async function handleDocumentMessage(msg, env) {
 }
 
 // ====== Callback Button Handler (Only Dynamic Repo Actions) ======
+// ====== Safe File Delete Helpers (Single File & Clear All Files) ======
+async function deleteSingleRepoFile(env, chatId, fullRepo, filePath) {
+  const info = await getRepoInfo(env, fullRepo);
+  const branch = info.default_branch;
+  let cleanPath = normalizePath(filePath);
+  if (cleanPath && !cleanPath.includes("/")) {
+    const tree = await getRecursiveTree(env, fullRepo, branch);
+    const exact = tree.find((f) => f.path === cleanPath);
+    if (!exact) {
+      const ends = tree.find((f) => f.path.endsWith("/" + cleanPath));
+      if (ends) cleanPath = ends.path;
+    }
+  }
+  if (!isSafeRepoPath(cleanPath)) throw new Error("বৈধ ফাইল পাথ দিন।");
+
+  const sha = await commitChangesAtomic(
+    env,
+    fullRepo,
+    branch,
+    branch,
+    false,
+    [{ path: cleanPath, action: "delete" }],
+    "chore: delete " + cleanPath + " via Telegram"
+  );
+  await setUserState(env, chatId, { pendingFile: "" });
+  const shortName = fullRepo.split("/")[1] || fullRepo;
+  await sendTelegram(
+    env,
+    chatId,
+    "✅ ফাইল ডিলিট হয়েছে: `" + cleanPath + "`\nরিপো: " + fullRepo + "\nCommit: " + sha.slice(0, 7) + "\nhttps://github.com/" + fullRepo + "/commit/" + sha,
+    repoInlineActions(shortName)
+  );
+}
+
+async function deleteAllRepoFiles(env, chatId, fullRepo) {
+  const info = await getRepoInfo(env, fullRepo);
+  const branch = info.default_branch;
+  const tree = await getRecursiveTree(env, fullRepo, branch);
+  if (tree.length === 0) {
+    await sendTelegram(env, chatId, "ℹ️ " + fullRepo + " রিপোজিটরি ইতিমধ্যেই খালি।");
+    return;
+  }
+
+  const changes = tree.map((f) => ({ path: f.path, action: "delete" }));
+  const sha = await commitChangesAtomic(
+    env,
+    fullRepo,
+    branch,
+    branch,
+    false,
+    changes,
+    "chore: delete all files (" + changes.length + ") via Telegram"
+  );
+  const shortName = fullRepo.split("/")[1] || fullRepo;
+  await sendTelegram(
+    env,
+    chatId,
+    [
+      "✅ " + fullRepo + "-এর সকল ফাইল ডিলিট করা হয়েছে!",
+      "মোট ডিলিট হয়েছে: " + changes.length + "টি ফাইল",
+      "Commit: " + sha.slice(0, 7),
+      "https://github.com/" + fullRepo + "/commit/" + sha,
+    ].join("\n"),
+    repoInlineActions(shortName)
+  );
+}
+
 async function handleCallback(cb, env) {
   const chatId = cb.message.chat.id;
   const userId = cb.from ? cb.from.id : 0;
@@ -1823,6 +1891,73 @@ async function handleCallback(cb, env) {
   await answerCallback(env, cb.id, "⏳ প্রসেস হচ্ছে...");
 
   try {
+    if (data === "del:cancel") {
+      await sendTelegram(env, chatId, "❌ ডিলিট বাতিল করা হয়েছে। কোনো ফাইল পরিবর্তন করা হয়নি।");
+      return;
+    }
+
+    if (data.startsWith("act:delmenu:")) {
+      const shortName = data.slice(12);
+      const fullRepo = await resolveRepo(env, shortName);
+      const info = await getRepoInfo(env, fullRepo);
+      const tree = await getRecursiveTree(env, fullRepo, info.default_branch);
+      await sendTelegram(
+        env,
+        chatId,
+        [
+          "🗑️ ফাইল ডিলিট মেনু — " + fullRepo,
+          "মোট ফাইল: " + tree.length + "টি",
+          "",
+          "• নির্দিষ্ট একটি ফাইল ডিলিট করতে লিখুন:",
+          "/delete " + shortName + " file.ext",
+          "• অথবা সব ফাইল একসাথে ডিলিট করতে নিচের বাটন চাপুন:",
+        ].join("\n"),
+        {
+          inline_keyboard: [
+            [{ text: "⚠️ সব ফাইল ডিলিট করুন (" + tree.length + "টি)", callback_data: "del:allask:" + shortName }],
+            [{ text: "❌ বাতিল", callback_data: "del:cancel" }],
+          ],
+        }
+      );
+      return;
+    }
+
+    if (data.startsWith("del:allask:")) {
+      const shortName = data.slice(11);
+      const fullRepo = await resolveRepo(env, shortName);
+      await sendTelegram(
+        env,
+        chatId,
+        "⚠️ সতর্কবার্তা! আপনি কি নিশ্চিতভাবে **" + fullRepo + "** রিপোর **সকল ফাইল** ডিলিট করতে চান?\n(কমিট হিস্ট্রি থেকে পরে ফেরত আনা যাবে, কিন্তু বর্তমান ব্রাঞ্চ সম্পূর্ণ খালি হয়ে যাবে।)",
+        {
+          inline_keyboard: [
+            [{ text: "🗑️ হ্যাঁ, সব ফাইল ডিলিট করুন", callback_data: "del:allok:" + shortName }],
+            [{ text: "❌ না, বাতিল করুন", callback_data: "del:cancel" }],
+          ],
+        }
+      );
+      return;
+    }
+
+    if (data.startsWith("del:allok:")) {
+      const shortName = data.slice(10);
+      const fullRepo = await resolveRepo(env, shortName);
+      await deleteAllRepoFiles(env, chatId, fullRepo);
+      return;
+    }
+
+    if (data.startsWith("del:oneok:")) {
+      const shortName = data.slice(10);
+      const fullRepo = await resolveRepo(env, shortName);
+      const cur = await getUserState(env, chatId);
+      if (!cur.pendingFile) {
+        await sendTelegram(env, chatId, "⚠️ কোনো ফাইল নির্বাচিত নেই। আবার `/delete " + shortName + " file.ext` লিখুন।");
+        return;
+      }
+      await deleteSingleRepoFile(env, chatId, fullRepo, cur.pendingFile);
+      return;
+    }
+
     if (data === "menu:repos") {
       await showReposList(env, chatId);
       return;
@@ -2117,6 +2252,84 @@ async function handleMessage(msg, env) {
         env,
         chatId,
         "🔁 প্রস্তুত! এখন **" + targetRepo + "** রিপোর `" + normalizePath(targetPath) + "` ফাইলটি রিপ্লেস করতে:\n• ফাইলটি আপলোড করুন, অথবা\n• সরাসরি নতুন কোডটি পেস্ট করে পাঠান।"
+      );
+      return;
+    }
+
+    if (text === "/delete" || text.startsWith("/delete ")) {
+      const parts = text.slice(7).trim().split(/\s+/).filter(Boolean);
+      if (parts.length === 0) {
+        if (state.repo) {
+          const shortName = state.repo.split("/")[1] || state.repo;
+          await sendTelegram(
+            env,
+            chatId,
+            "🗑️ " + state.repo + "-এ ডিলিট করতে:\n• একটি ফাইল: `/delete file.ext`\n• সব ফাইল: নিচের বাটন চাপুন",
+            {
+              inline_keyboard: [
+                [{ text: "⚠️ সব ফাইল ডিলিট করুন", callback_data: "del:allask:" + shortName }],
+                [{ text: "❌ বাতিল", callback_data: "del:cancel" }],
+              ],
+            }
+          );
+          return;
+        }
+        await sendTelegram(env, chatId, "উদাহরণ:\n/delete my-repo file.ext\n/delete my-repo all");
+        return;
+      }
+
+      let targetRepo = state.repo;
+      let targetFile = "";
+      if (parts.length === 1) {
+        if (!state.repo) {
+          targetRepo = await resolveRepo(env, parts[0]);
+          const shortName = targetRepo.split("/")[1] || targetRepo;
+          await sendTelegram(
+            env,
+            chatId,
+            "🗑️ " + targetRepo + "-এ সব ফাইল ডিলিট করবেন?",
+            {
+              inline_keyboard: [
+                [{ text: "⚠️ হ্যাঁ, সব ফাইল ডিলিট করুন", callback_data: "del:allask:" + shortName }],
+                [{ text: "❌ বাতিল", callback_data: "del:cancel" }],
+              ],
+            }
+          );
+          return;
+        }
+        targetFile = parts[0];
+      } else {
+        targetRepo = await resolveRepo(env, parts[0]);
+        targetFile = parts[1];
+      }
+
+      const shortName = targetRepo.split("/")[1] || targetRepo;
+      if (targetFile.toLowerCase() === "all") {
+        await sendTelegram(
+          env,
+          chatId,
+          "⚠️ আপনি কি নিশ্চিতভাবে **" + targetRepo + "**-এর **সকল ফাইল** ডিলিট করতে চান?",
+          {
+            inline_keyboard: [
+              [{ text: "🗑️ হ্যাঁ, সব ফাইল ডিলিট করুন", callback_data: "del:allok:" + shortName }],
+              [{ text: "❌ না, বাতিল করুন", callback_data: "del:cancel" }],
+            ],
+          }
+        );
+        return;
+      }
+
+      await setUserState(env, chatId, { repo: targetRepo, pendingFile: normalizePath(targetFile) });
+      await sendTelegram(
+        env,
+        chatId,
+        "⚠️ আপনি কি নিশ্চিতভাবে **" + targetRepo + "** থেকে `" + normalizePath(targetFile) + "` ফাইলটি ডিলিট করতে চান?",
+        {
+          inline_keyboard: [
+            [{ text: "✅ হ্যাঁ, ডিলিট করুন", callback_data: "del:oneok:" + shortName }],
+            [{ text: "❌ না, বাতিল করুন", callback_data: "del:cancel" }],
+          ],
+        }
       );
       return;
     }
