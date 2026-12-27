@@ -670,8 +670,8 @@ async function unzipRepoFile(env, chatId, fullRepo, zipPath) {
   const zipBytes = await readBinaryFileBytes(env, fullRepo, targetZip, branch);
   const extracted = await parseZipFiles(zipBytes);
   if (extracted.length === 0) throw new Error("ZIP ফাইলের ভেতরে কোনো ফাইল পাওয়া যায়নি।");
-  if (extracted.length > 60) {
-    throw new Error("ZIP-এ " + extracted.length + "টি ফাইল আছে (Cloudflare Worker সীমা ৬০টি ফাইল)।");
+  if (extracted.length > 200) {
+    throw new Error("ZIP-এ " + extracted.length + "টি ফাইল আছে (সর্বোচ্চ ২০০টি ফাইল সমর্থিত)।");
   }
 
   await sendTelegram(env, chatId, "📤 " + extracted.length + "টি ফাইল GitHub-এ আনজিপ করে কমিট করছি...");
@@ -685,14 +685,35 @@ async function unzipRepoFile(env, chatId, fullRepo, zipPath) {
   const baseCommit = await ghFetch(env, "/repos/" + fullRepo + "/git/commits/" + baseCommitSha);
   const baseTreeSha = baseCommit.tree.sha;
 
+  function isLikelyText(bytes) {
+    const checkLen = Math.min(bytes.length, 4096);
+    for (let j = 0; j < checkLen; j++) {
+      if (bytes[j] === 0) return false;
+    }
+    return true;
+  }
+
+  const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
   const treeEntries = [];
+  let blobCalls = 0;
   for (let i = 0; i < extracted.length; i++) {
     const f = extracted[i];
-    const blob = await ghFetch(env, "/repos/" + fullRepo + "/git/blobs", {
-      method: "POST",
-      body: JSON.stringify({ content: bytesToBase64(f.bytes), encoding: "base64" }),
-    });
-    treeEntries.push({ path: f.path, mode: "100644", type: "blob", sha: blob.sha });
+    if (isLikelyText(f.bytes)) {
+      // Inline UTF-8 content directly in git/trees (uses 0 extra subrequests!)
+      treeEntries.push({
+        path: f.path,
+        mode: "100644",
+        type: "blob",
+        content: utf8Decoder.decode(f.bytes),
+      });
+    } else if (blobCalls < 30) {
+      blobCalls++;
+      const blob = await ghFetch(env, "/repos/" + fullRepo + "/git/blobs", {
+        method: "POST",
+        body: JSON.stringify({ content: bytesToBase64(f.bytes), encoding: "base64" }),
+      });
+      treeEntries.push({ path: f.path, mode: "100644", type: "blob", sha: blob.sha });
+    }
   }
 
   const newTree = await ghFetch(env, "/repos/" + fullRepo + "/git/trees", {
