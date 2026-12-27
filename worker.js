@@ -412,6 +412,73 @@ async function readBinaryFileBytes(env, fullRepo, filePath, branch) {
   throw new Error("ফাইলের কনটেন্ট পাওয়া যায়নি।");
 }
 
+// Fallback per-file commit via Contents API (immune to git/trees 404 & missing workflow scope!)
+async function commitChangesViaContentsFallback(env, fullRepo, targetBranch, changes, commitMessage) {
+  let lastSha = "";
+  const skipped = [];
+
+  for (let i = 0; i < changes.length; i++) {
+    const ch = changes[i];
+    const cleanPath = normalizePath(ch.path);
+    if (!isSafeRepoPath(cleanPath)) continue;
+    const encoded = cleanPath.split("/").map(encodeURIComponent).join("/");
+
+    try {
+      // Check existing sha if file already exists
+      let existingSha = null;
+      const getRes = await fetch(
+        GH + "/repos/" + fullRepo + "/contents/" + encoded + "?ref=" + encodeURIComponent(targetBranch),
+        { headers: ghHeaders(env) }
+      );
+      if (getRes.ok) {
+        const gData = await getRes.json();
+        existingSha = gData.sha || null;
+      }
+
+      if (ch.action === "delete") {
+        if (!existingSha) continue;
+        const delRes = await fetch(GH + "/repos/" + fullRepo + "/contents/" + encoded, {
+          method: "DELETE",
+          headers: ghHeaders(env),
+          body: JSON.stringify({
+            message: commitMessage + " (delete " + cleanPath + ")",
+            sha: existingSha,
+            branch: targetBranch,
+          }),
+        });
+        if (!delRes.ok) throw new Error("DELETE " + delRes.status);
+        const delData = await delRes.json();
+        if (delData.commit && delData.commit.sha) lastSha = delData.commit.sha;
+      } else {
+        const b64 = ch.encoding === "base64" ? ch.content : toBase64(String(ch.content || ""));
+        const body = {
+          message: commitMessage + " (" + cleanPath + ")",
+          content: b64,
+          branch: targetBranch,
+        };
+        if (existingSha) body.sha = existingSha;
+
+        const putRes = await fetch(GH + "/repos/" + fullRepo + "/contents/" + encoded, {
+          method: "PUT",
+          headers: ghHeaders(env),
+          body: JSON.stringify(body),
+        });
+        const putText = await putRes.text();
+        if (!putRes.ok) throw new Error("PUT " + putRes.status + ": " + putText.slice(0, 120));
+        const putData = putText ? JSON.parse(putText) : {};
+        if (putData.commit && putData.commit.sha) lastSha = putData.commit.sha;
+      }
+    } catch (err) {
+      skipped.push(cleanPath);
+    }
+  }
+
+  if (!lastSha && skipped.length > 0) {
+    throw new Error("কোনো ফাইলই কমিট করা যায়নি। স্কিপড: " + skipped.join(", "));
+  }
+  return lastSha || "committed";
+}
+
 async function commitChangesAtomic(
   env,
   fullRepo,
@@ -493,6 +560,10 @@ async function commitChangesAtomic(
     } catch (err) {
       lastErr = err;
       const em = err instanceof Error ? err.message : String(err);
+      if (em.includes("404") || em.includes("403") || em.includes("git/trees")) {
+        // Permanent fix: never crash on git/trees 404 (e.g. missing workflow scope or empty tree)
+        return await commitChangesViaContentsFallback(env, fullRepo, targetBranch, changes, commitMessage);
+      }
       if (attempt < maxAttempts && (em.includes("422") || em.includes("Reference cannot be updated") || em.includes("fast forward"))) {
         await new Promise((r) => setTimeout(r, 300 * attempt));
         continue;
@@ -792,6 +863,7 @@ async function runWriteAgent(env, chatId, fullRepo, instruction, mode, mediaPart
   const systemPrompt = [
     roles[mode],
     "Always write COMPLETE, full, production-ready file contents (unlimited lines and columns; NEVER truncate or use '// ... rest of code').",
+    "Do NOT create or modify .github/workflows/*.yml files unless the user explicitly asks for GitHub Actions CI.",
     "Verify syntax, imports, variable names, and exact matching file extensions before responding.",
     "IMPORTANT: Do NOT wrap code in JSON or markdown fences. Use EXACTLY this raw block format so quotes and backslashes never break:",
     "<<<META>>>",
@@ -2718,39 +2790,4 @@ export default {
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
           url: webhookUrl,
-          allowed_updates: ["message", "callback_query"],
-        }),
-      });
-      return new Response(await res.text(), {
-        headers: { "Content-Type": "application/json" },
-      });
-    }
-
-    if (url.pathname === "/webhook" && request.method === "POST") {
-      const update = await request.json();
-      if (update.callback_query) {
-        ctx.waitUntil(handleCallback(update.callback_query, env));
-      } else if (update.message) {
-        const chatId = update.message.chat.id;
-        if (update.message.photo && update.message.photo.length > 0) {
-          ctx.waitUntil(
-            handlePhotoMessage(update.message, env).catch((err) =>
-              sendTelegram(env, chatId, "❌ ফটো প্রসেস এরর: " + (err instanceof Error ? err.message : String(err)), mainReplyKeyboard())
-            )
-          );
-        } else if (update.message.document) {
-          ctx.waitUntil(
-            handleDocumentMessage(update.message, env).catch((err) =>
-              sendTelegram(env, chatId, "❌ ফাইল প্রসেস এরর: " + (err instanceof Error ? err.message : String(err)), mainReplyKeyboard())
-            )
-          );
-        } else if (update.message.text) {
-          ctx.waitUntil(handleMessage(update.message, env));
-        }
-      }
-      return new Response("ok");
-    }
-
-    return new Response("ok");
-  },
-};
+          allowed_updates: ["message", "
