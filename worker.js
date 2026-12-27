@@ -1,4 +1,3 @@
-```javascript
 // Minimal Cloudflare Worker (NO KV, NO OAuth, NO extras)
 // Worker Variables needed:
 // 1. TELEGRAM_BOT_TOKEN
@@ -154,4 +153,4 @@ export default {
     return new Response("ok");
   },
 };
-```
+
