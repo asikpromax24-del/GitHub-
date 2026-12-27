@@ -27,6 +27,7 @@ const BTN = {
   PR: "🔀 Pull Request",
   TEST: "🧪 Live Test",
   UPLOAD: "📦 Upload ZIP / File",
+  REPLACE: "🔁 Replace File",
   NEW_REPO: "➕ New Repo",
 };
 
@@ -169,7 +170,7 @@ async function getUserState(env, chatId) {
       if (raw) return JSON.parse(raw);
     } catch (_) {}
   }
-  return MEM_STATE.get(key) || { repo: "", mode: "", pendingIssue: "" };
+  return MEM_STATE.get(key) || { repo: "", mode: "", pendingIssue: "", pendingFile: "" };
 }
 
 async function setUserState(env, chatId, patch) {
@@ -179,6 +180,7 @@ async function setUserState(env, chatId, patch) {
     repo: patch.repo !== undefined ? patch.repo : current.repo || "",
     mode: patch.mode !== undefined ? patch.mode : current.mode || "",
     pendingIssue: patch.pendingIssue !== undefined ? patch.pendingIssue : current.pendingIssue || "",
+    pendingFile: patch.pendingFile !== undefined ? patch.pendingFile : current.pendingFile || "",
   };
   MEM_STATE.set(key, next);
   if (env.BOT_KV && typeof env.BOT_KV.put === "function") {
@@ -202,7 +204,7 @@ function mainReplyKeyboard() {
       [{ text: BTN.RESEARCH }, { text: BTN.PLAN }],
       [{ text: BTN.REVIEW }, { text: BTN.PR }],
       [{ text: BTN.TEST }, { text: BTN.UPLOAD }],
-      [{ text: BTN.NEW_REPO }],
+      [{ text: BTN.REPLACE }, { text: BTN.NEW_REPO }],
     ],
     resize_keyboard: true,
     is_persistent: true,
@@ -304,6 +306,7 @@ function statusText(state) {
     review: "📝 Code Review",
     pr: "🔀 Pull Request",
     test: "🧪 Live Test",
+    replace: "🔁 Replace File",
     new_repo: "➕ New Repo",
   };
   const modeLine = state.mode
@@ -1054,15 +1057,42 @@ async function setupGitHubActionsCI(env, chatId, fullRepo) {
     "",
   ].join("\n");
 
-  const sha = await commitChangesAtomic(
-    env,
-    fullRepo,
-    branch,
-    branch,
-    false,
-    [{ path: ".github/workflows/ci-test.yml", action: "upsert", content: workflowYaml }],
-    "ci: add automated GitHub Actions live test workflow"
-  );
+  let sha = "";
+  try {
+    sha = await commitChangesAtomic(
+      env,
+      fullRepo,
+      branch,
+      branch,
+      false,
+      [{ path: ".github/workflows/ci-test.yml", action: "upsert", content: workflowYaml }],
+      "ci: add automated GitHub Actions live test workflow"
+    );
+  } catch (err) {
+    const em = err instanceof Error ? err.message : String(err);
+    await sendTelegramDocument(
+      env,
+      chatId,
+      "ci-test.yml",
+      workflowYaml,
+      "📄 .github/workflows/ci-test.yml (ম্যানুয়ালি আপলোডের জন্য)"
+    );
+    if (em.includes("404") || em.includes("403") || em.includes("workflow")) {
+      await sendTelegram(
+        env,
+        chatId,
+        [
+          "⚠️ GitHub টোকেনে workflow পারমিশন না থাকায় ফাইলটি সরাসরি কমিট হয়নি।",
+          "",
+          "সমাধান (যেকোনো একটি করুন):",
+          "১) আপনার GitHub Token-এ `workflow` স্কোপ (Classic PAT) অথবা `Workflows: Read and write` (Fine-grained PAT) চালু করুন।",
+          "২) অথবা উপরের `ci-test.yml` ফাইলটি ডাউনলোড করে রিপোর `.github/workflows/ci-test.yml` পাথে আপলোড করে দিন।",
+        ].join("\n")
+      );
+      return;
+    }
+    throw err;
+  }
 
   const shortName = fullRepo.split("/")[1] || fullRepo;
   await sendTelegram(
@@ -1461,6 +1491,76 @@ async function handlePhotoMessage(msg, env) {
 }
 
 // ====== Telegram Document Handler (ZIP / PDF / Any Code File) ======
+// ====== Direct Verbatim File Replace (No AI Modification) ======
+async function replaceRepoFileDirect(env, chatId, fullRepo, targetPath, contentBytesOrString) {
+  const info = await getRepoInfo(env, fullRepo);
+  const branch = info.default_branch;
+  let cleanPath = normalizePath(targetPath);
+
+  // If only basename given (e.g. "worker.js"), auto-locate exact path inside repo tree if it exists
+  if (cleanPath && !cleanPath.includes("/")) {
+    const tree = await getRecursiveTree(env, fullRepo, branch);
+    const exactMatch = tree.find((f) => f.path === cleanPath);
+    if (!exactMatch) {
+      const endsMatch = tree.find((f) => f.path.endsWith("/" + cleanPath));
+      if (endsMatch) cleanPath = endsMatch.path;
+    }
+  }
+
+  if (!isSafeRepoPath(cleanPath)) {
+    throw new Error("বৈধ ফাইল পাথ দিন (যেমন: worker.js বা src/bot.py)।");
+  }
+
+  let change;
+  if (contentBytesOrString instanceof Uint8Array) {
+    if (isLikelyText(contentBytesOrString)) {
+      change = {
+        path: cleanPath,
+        action: "upsert",
+        content: new TextDecoder("utf-8").decode(contentBytesOrString),
+      };
+    } else {
+      change = {
+        path: cleanPath,
+        action: "upsert",
+        encoding: "base64",
+        content: bytesToBase64(contentBytesOrString),
+      };
+    }
+  } else {
+    change = {
+      path: cleanPath,
+      action: "upsert",
+      content: String(contentBytesOrString),
+    };
+  }
+
+  const sha = await commitChangesAtomic(
+    env,
+    fullRepo,
+    branch,
+    branch,
+    false,
+    [change],
+    "chore: replace " + cleanPath + " via Telegram"
+  );
+
+  await setUserState(env, chatId, { repo: fullRepo, mode: "", pendingFile: "" });
+  const shortName = fullRepo.split("/")[1] || fullRepo;
+  await sendTelegram(
+    env,
+    chatId,
+    [
+      "✅ ফাইলটি হুবহু রিপ্লেস করা হয়েছে (AI পরিবর্তন ছাড়াই)!",
+      "রিপো: " + fullRepo + " (" + branch + ")",
+      "ফাইল: " + cleanPath,
+      "Commit: " + sha.slice(0, 7),
+      "https://github.com/" + fullRepo + "/commit/" + sha,
+    ].join("\n"),
+    repoInlineActions(shortName)
+  );
+}
+
 async function handleDocumentMessage(msg, env) {
   const chatId = msg.chat.id;
   const userId = msg.from ? msg.from.id : 0;
@@ -1483,6 +1583,33 @@ async function handleDocumentMessage(msg, env) {
 
   await sendTelegram(env, chatId, "📥 ফাইল গ্রহণ করেছি: " + fileName + " — প্রসেস করছি...");
   const dl = await downloadTelegramFile(env, doc.file_id);
+
+  // Case 0: Direct verbatim file replace when in replace mode OR caption starts with /replace
+  const lowerCap = caption.toLowerCase();
+  if (lowerCap.startsWith("/replace") || (state.mode === "replace" && state.repo)) {
+    let targetRepo = state.repo;
+    let targetPath = state.pendingFile || fileName;
+    if (lowerCap.startsWith("/replace")) {
+      const parts = caption.slice(8).trim().split(/\s+/).filter(Boolean);
+      if (parts.length === 1) {
+        if (state.repo) {
+          targetPath = parts[0];
+        } else {
+          targetRepo = await resolveRepo(env, parts[0]);
+          targetPath = fileName;
+        }
+      } else if (parts.length >= 2) {
+        targetRepo = await resolveRepo(env, parts[0]);
+        targetPath = parts[1];
+      }
+    }
+    if (!targetRepo) {
+      await sendTelegram(env, chatId, "আগে 📂 My Repos থেকে একটি রিপো সিলেক্ট করুন অথবা ক্যাপশনে `/replace repo " + fileName + "` লিখুন।");
+      return;
+    }
+    await replaceRepoFileDirect(env, chatId, targetRepo, targetPath, dl.bytes);
+    return;
+  }
 
   // Case 1: Image sent as document
   if (mime.startsWith("image/")) {
@@ -1730,6 +1857,7 @@ async function handleCallback(cb, env) {
           "/code " + shortName + " নতুন ফিচারের বিবরণ",
           "/review " + shortName + " চেক করার বিষয়",
           "/pr " + shortName + " পরিবর্তনের বিবরণ",
+          "/replace " + shortName + " file.ext (সরাসরি ফাইল রিপ্লেস)",
         ]
           .filter(Boolean)
           .join("\n"),
@@ -1888,6 +2016,7 @@ async function handleMessage(msg, env) {
       { btn: BTN.REVIEW, mode: "review", prompt: "🧪 Code Review মোড চালু হয়েছে।\nকোন অংশ বা পুরো রিপো রিভিউ করতে চান লিখুন:" },
       { btn: BTN.PR, mode: "pr", prompt: "🔀 Pull Request মোড চালু হয়েছে।\nকোন পরিবর্তন নতুন ব্রাঞ্চে PR করতে চান লিখুন:" },
       { btn: BTN.TEST, mode: "test", prompt: "🧪 Live Test মোড চালু হয়েছে।\n• অ্যাক্টিভ রিপো টেস্ট করতে যেকোনো কিছু লিখুন (যেমন: run)\n• লাইভ ওয়েবসাইট/বট URL টেস্ট করতে সরাসরি লিংক পাঠান (https://...)" },
+      { btn: BTN.REPLACE, mode: "replace", prompt: "🔁 Replace File মোড চালু হয়েছে (AI পরিবর্তন ছাড়াই হুবহু রিপ্লেস হবে)।\n• সরাসরি ফাইল আপলোড করুন (যেমন: worker.js বা bot.py)\n• অথবা কোড পেস্ট করতে লিখুন:\n/replace <filePath>\n<আপনার সম্পূর্ণ কোড>" },
       { btn: BTN.NEW_REPO, mode: "new_repo", prompt: "➕ নতুন রিপো তৈরি করতে নাম লিখুন (যেমন: my-app অথবা my-app private):" },
     ];
 
@@ -1938,6 +2067,57 @@ async function handleMessage(msg, env) {
       const zipPath = sp === -1 ? "" : rest.slice(sp + 1).trim();
       const fullRepo = await resolveRepo(env, repoArg);
       await unzipRepoFile(env, chatId, fullRepo, zipPath);
+      return;
+    }
+
+    if (text === "/replace" || text.startsWith("/replace ") || text.startsWith("/replace\n")) {
+      const nl = text.indexOf("\n");
+      const header = (nl === -1 ? text : text.slice(0, nl)).slice(8).trim();
+      const bodyCode = nl === -1 ? "" : text.slice(nl + 1);
+      const parts = header ? header.split(/\s+/) : [];
+
+      if (parts.length === 0) {
+        await setUserState(env, chatId, { mode: "replace", pendingFile: "" });
+        await sendTelegram(
+          env,
+          chatId,
+          [
+            "🔁 Replace File মোড চালু হয়েছে।",
+            "ব্যবহারবিধি:",
+            "১) সরাসরি ফাইল আপলোড করুন (অ্যাক্টিভ রিপোতে হুবহু রিপ্লেস হবে)",
+            "২) অথবা এভাবে কোড পেস্ট করে পাঠান:",
+            "/replace my-repo worker.js",
+            "<আপনার সম্পূর্ণ কোড>",
+            state.repo ? "\n📌 অ্যাক্টিভ রিপো: " + state.repo : "",
+          ].filter(Boolean).join("\n")
+        );
+        return;
+      }
+
+      let targetRepo = state.repo;
+      let targetPath = "";
+      if (parts.length === 1) {
+        if (!state.repo) {
+          await sendTelegram(env, chatId, "আগে রিপো সিলেক্ট করুন অথবা লিখুন:\n/replace my-repo worker.js");
+          return;
+        }
+        targetPath = parts[0];
+      } else {
+        targetRepo = await resolveRepo(env, parts[0]);
+        targetPath = parts[1];
+      }
+
+      if (bodyCode.trim().length > 0) {
+        await replaceRepoFileDirect(env, chatId, targetRepo, targetPath, bodyCode);
+        return;
+      }
+
+      await setUserState(env, chatId, { repo: targetRepo, mode: "replace", pendingFile: normalizePath(targetPath) });
+      await sendTelegram(
+        env,
+        chatId,
+        "🔁 প্রস্তুত! এখন **" + targetRepo + "** রিপোর `" + normalizePath(targetPath) + "` ফাইলটি রিপ্লেস করতে:\n• ফাইলটি আপলোড করুন, অথবা\n• সরাসরি নতুন কোডটি পেস্ট করে পাঠান।"
+      );
       return;
     }
 
@@ -2022,6 +2202,19 @@ async function handleMessage(msg, env) {
         chatId,
         "✅ নতুন রিপো তৈরি ও অ্যাক্টিভ করা হয়েছে:\n" + created.html_url,
         repoInlineActions(created.name)
+      );
+      return;
+    }
+
+    if (state.mode === "replace") {
+      if (state.repo && state.pendingFile) {
+        await replaceRepoFileDirect(env, chatId, state.repo, state.pendingFile, msg.text);
+        return;
+      }
+      await sendTelegram(
+        env,
+        chatId,
+        "🔁 কোন ফাইলটি রিপ্লেস করবেন তা জানান:\n• সরাসরি ফাইলটি আপলোড করুন, অথবা\n• লিখুন: /replace worker.js\n<আপনার সম্পূর্ণ কোড>"
       );
       return;
     }
