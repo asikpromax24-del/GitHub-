@@ -138,6 +138,7 @@ function repoPanelKeyboard(shortName) {
         { text: "🧪 Review", callback_data: "tpl:review:" + shortName },
         { text: "🔀 Open PR", callback_data: "tpl:pr:" + shortName },
       ],
+      [{ text: "📦 Unzip Repo ZIP", callback_data: "act:unzip:" + shortName }],
       [{ text: "⬅️ Back to Repos", callback_data: "menu:repos" }],
     ],
   };
@@ -519,6 +520,228 @@ async function runWriteAgent(env, chatId, fullRepo, instruction, mode) {
   );
 }
 
+
+// ====== Native Zero-Dependency ZIP Extractor (Web Standard DecompressionStream) ======
+async function inflateRawBytes(compressedBytes) {
+  const ds = new DecompressionStream("deflate-raw");
+  const writer = ds.writable.getWriter();
+  writer.write(compressedBytes);
+  writer.close();
+  const reader = ds.readable.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const res = await reader.read();
+    if (res.done) break;
+    chunks.push(res.value);
+    total += res.value.length;
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (let i = 0; i < chunks.length; i++) {
+    out.set(chunks[i], offset);
+    offset += chunks[i].length;
+  }
+  return out;
+}
+
+async function parseZipFiles(zipBytes) {
+  const view = new DataView(zipBytes.buffer, zipBytes.byteOffset, zipBytes.byteLength);
+  const files = [];
+  let eocdOffset = -1;
+  const minOffset = Math.max(0, zipBytes.length - 65557);
+  for (let i = zipBytes.length - 22; i >= minOffset; i--) {
+    if (view.getUint32(i, true) === 0x06054b50) {
+      eocdOffset = i;
+      break;
+    }
+  }
+  if (eocdOffset === -1) throw new Error("সঠিক ZIP ফাইল নয় (EOCD পাওয়া যায়নি)।");
+
+  const cdCount = view.getUint16(eocdOffset + 10, true);
+  let cdOffset = view.getUint32(eocdOffset + 16, true);
+  const nameDecoder = new TextDecoder("utf-8");
+
+  for (let i = 0; i < cdCount; i++) {
+    if (view.getUint32(cdOffset, true) !== 0x02014b50) {
+      throw new Error("ZIP Central Directory পড়া যায়নি।");
+    }
+    const method = view.getUint16(cdOffset + 10, true);
+    const compSize = view.getUint32(cdOffset + 20, true);
+    const nameLen = view.getUint16(cdOffset + 28, true);
+    const extraLen = view.getUint16(cdOffset + 30, true);
+    const commentLen = view.getUint16(cdOffset + 32, true);
+    const localHeaderOffset = view.getUint32(cdOffset + 42, true);
+
+    const fileName = nameDecoder.decode(zipBytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen));
+    cdOffset += 46 + nameLen + extraLen + commentLen;
+
+    if (!fileName || fileName.endsWith("/") || fileName.indexOf("__MACOSX/") !== -1) {
+      continue;
+    }
+
+    if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
+      continue;
+    }
+    const lhNameLen = view.getUint16(localHeaderOffset + 26, true);
+    const lhExtraLen = view.getUint16(localHeaderOffset + 28, true);
+    const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
+    const compData = zipBytes.subarray(dataStart, dataStart + compSize);
+
+    let rawData;
+    if (method === 0) {
+      rawData = compData;
+    } else if (method === 8) {
+      rawData = await inflateRawBytes(compData);
+    } else {
+      throw new Error("অসমর্থিত ZIP কম্প্রেশন মেথড: " + method + " (" + fileName + ")");
+    }
+    files.push({ path: fileName.replace(/^\/+/, ""), bytes: rawData });
+  }
+
+  // Strip common single top-level wrapper folder (e.g. "my-proj/src/index.js" -> "src/index.js")
+  if (files.length > 0) {
+    const firstParts = files[0].path.split("/");
+    if (firstParts.length > 1) {
+      const prefix = firstParts[0] + "/";
+      const allShare = files.every(function (f) {
+        return f.path.startsWith(prefix);
+      });
+      if (allShare) {
+        for (let i = 0; i < files.length; i++) {
+          files[i].path = files[i].path.slice(prefix.length);
+        }
+      }
+    }
+  }
+  return files;
+}
+
+async function readBinaryFileBytes(env, fullRepo, filePath, branch) {
+  const cleanPath = filePath.replace(/^\/+/, "");
+  const encoded = cleanPath.split("/").map(encodeURIComponent).join("/");
+  const res = await fetch(
+    GH + "/repos/" + fullRepo + "/contents/" + encoded + "?ref=" + encodeURIComponent(branch),
+    { headers: ghHeaders(env) }
+  );
+  if (!res.ok) throw new Error("ZIP ফাইল পড়া যায়নি (" + res.status + "): " + cleanPath);
+  const meta = await res.json();
+  if (meta.content && meta.encoding === "base64") {
+    const bin = atob(meta.content.replace(/\s+/g, ""));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+  // Larger files (>1MB) use Git Blobs API
+  if (meta.sha) {
+    const blob = await ghFetch(env, "/repos/" + fullRepo + "/git/blobs/" + meta.sha);
+    const bin = atob(blob.content.replace(/\s+/g, ""));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    return bytes;
+  }
+  throw new Error("ZIP ফাইলের কনটেন্ট পাওয়া যায়নি।");
+}
+
+function bytesToBase64(bytes) {
+  let bin = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(bin);
+}
+
+async function unzipRepoFile(env, chatId, fullRepo, zipPath) {
+  const info = await getRepoInfo(env, fullRepo);
+  const branch = info.default_branch;
+
+  let targetZip = zipPath;
+  if (!targetZip) {
+    const tree = await getRecursiveTree(env, fullRepo, branch);
+    const found = tree.find(function (f) {
+      return f.path.toLowerCase().endsWith(".zip");
+    });
+    if (!found) throw new Error("এই রিপোজিটরিতে কোনো .zip ফাইল পাওয়া যায়নি।");
+    targetZip = found.path;
+  }
+
+  await sendTelegram(env, chatId, "📦 " + targetZip + " ডাউনলোড ও আনজিপ করছি...");
+  const zipBytes = await readBinaryFileBytes(env, fullRepo, targetZip, branch);
+  const extracted = await parseZipFiles(zipBytes);
+  if (extracted.length === 0) throw new Error("ZIP ফাইলের ভেতরে কোনো ফাইল পাওয়া যায়নি।");
+  if (extracted.length > 60) {
+    throw new Error("ZIP-এ " + extracted.length + "টি ফাইল আছে (Cloudflare Worker সীমা ৬০টি ফাইল)।");
+  }
+
+  await sendTelegram(env, chatId, "📤 " + extracted.length + "টি ফাইল GitHub-এ আনজিপ করে কমিট করছি...");
+
+  // Commit all extracted binary/text bytes atomically in ONE commit
+  const refData = await ghFetch(
+    env,
+    "/repos/" + fullRepo + "/git/ref/heads/" + encodeURIComponent(branch)
+  );
+  const baseCommitSha = refData.object.sha;
+  const baseCommit = await ghFetch(env, "/repos/" + fullRepo + "/git/commits/" + baseCommitSha);
+  const baseTreeSha = baseCommit.tree.sha;
+
+  const treeEntries = [];
+  for (let i = 0; i < extracted.length; i++) {
+    const f = extracted[i];
+    const blob = await ghFetch(env, "/repos/" + fullRepo + "/git/blobs", {
+      method: "POST",
+      body: JSON.stringify({ content: bytesToBase64(f.bytes), encoding: "base64" }),
+    });
+    treeEntries.push({ path: f.path, mode: "100644", type: "blob", sha: blob.sha });
+  }
+
+  const newTree = await ghFetch(env, "/repos/" + fullRepo + "/git/trees", {
+    method: "POST",
+    body: JSON.stringify({ base_tree: baseTreeSha, tree: treeEntries }),
+  });
+
+  const newCommit = await ghFetch(env, "/repos/" + fullRepo + "/git/commits", {
+    method: "POST",
+    body: JSON.stringify({
+      message: "chore: extract " + targetZip + " (" + extracted.length + " files)",
+      tree: newTree.sha,
+      parents: [baseCommitSha],
+    }),
+  });
+
+  await ghFetch(
+    env,
+    "/repos/" + fullRepo + "/git/refs/heads/" + encodeURIComponent(branch),
+    {
+      method: "PATCH",
+      body: JSON.stringify({ sha: newCommit.sha, force: false }),
+    }
+  );
+
+  const preview = extracted.slice(0, 25).map(function (f) {
+    return "📄 " + f.path;
+  });
+  if (extracted.length > 25) preview.push("...এবং আরও " + (extracted.length - 25) + "টি ফাইল");
+
+  const shortName = fullRepo.split("/")[1] || fullRepo;
+  await sendTelegram(
+    env,
+    chatId,
+    [
+      "✅ আনজিপ ও পুশ সম্পন্ন!",
+      "━━━━━━━━━━━━━━━━━━━━━━━━",
+      "Repo: " + fullRepo + " (" + branch + ")",
+      "ZIP: " + targetZip,
+      "মোট ফাইল: " + extracted.length + "টি",
+      "",
+      preview.join("\n"),
+      "",
+      "https://github.com/" + fullRepo + "/commit/" + newCommit.sha,
+    ].join("\n"),
+    repoPanelKeyboard(shortName)
+  );
+}
+
 // ====== Callback Button Handler ======
 async function handleCallback(cb, env) {
   const chatId = cb.message.chat.id;
@@ -593,6 +816,13 @@ async function handleCallback(cb, env) {
         "🌲 " + fullRepo + " (" + info.default_branch + ") — " + tree.length + "টি ফাইল:\n" + (lines.join("\n") || "(খালি)"),
         repoPanelKeyboard(shortName)
       );
+      return;
+    }
+
+    if (data.startsWith("act:unzip:")) {
+      const shortName = data.slice(10);
+      const fullRepo = await resolveRepo(env, shortName);
+      await unzipRepoFile(env, chatId, fullRepo, "");
       return;
     }
 
@@ -678,6 +908,16 @@ async function handleMessage(msg, env) {
         rows.push(pair);
       }
       await sendTelegram(env, chatId, "📂 আপনার রিপোজিটরি সিলেক্ট করুন:", { inline_keyboard: rows });
+      return;
+    }
+
+    if (text.startsWith("/unzip ")) {
+      const rest = text.slice(7).trim();
+      const sp = rest.indexOf(" ");
+      const repoArg = sp === -1 ? rest : rest.slice(0, sp);
+      const zipPath = sp === -1 ? "" : rest.slice(sp + 1).trim();
+      const fullRepo = await resolveRepo(env, repoArg);
+      await unzipRepoFile(env, chatId, fullRepo, zipPath);
       return;
     }
 
@@ -774,4 +1014,3 @@ export default {
     return new Response("ok");
   },
 };
-
