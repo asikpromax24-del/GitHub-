@@ -168,7 +168,7 @@ async function getUserState(env, chatId) {
       if (raw) return JSON.parse(raw);
     } catch (_) {}
   }
-  return MEM_STATE.get(key) || { repo: "", mode: "" };
+  return MEM_STATE.get(key) || { repo: "", mode: "", pendingIssue: "" };
 }
 
 async function setUserState(env, chatId, patch) {
@@ -177,6 +177,7 @@ async function setUserState(env, chatId, patch) {
   const next = {
     repo: patch.repo !== undefined ? patch.repo : current.repo || "",
     mode: patch.mode !== undefined ? patch.mode : current.mode || "",
+    pendingIssue: patch.pendingIssue !== undefined ? patch.pendingIssue : current.pendingIssue || "",
   };
   MEM_STATE.set(key, next);
   if (env.BOT_KV && typeof env.BOT_KV.put === "function") {
@@ -1083,6 +1084,42 @@ async function unzipRepoFile(env, chatId, fullRepo, zipPath) {
 }
 
 // ====== Telegram Photo / Screenshot Handler ======
+// ====== Auto-Detect Repo & Probable File from Error/Screenshot ======
+async function autoDetectRepoFromIssue(env, issueText, mediaParts) {
+  let repos = [];
+  try {
+    repos = await ghFetch(env, "/user/repos?sort=updated&per_page=20");
+  } catch (_) {}
+  const repoSummary = (Array.isArray(repos) ? repos : []).map(
+    (r) => r.full_name + " | lang: " + (r.language || "Mixed") + (r.description ? " | " + r.description : "")
+  );
+
+  const systemPrompt = [
+    "You are an expert debugging engineer.",
+    "Step 1: Inspect the screenshot/error/text carefully and explain what the exact problem is in concise Bengali.",
+    "Step 2: Identify the most likely file names/functions causing it.",
+    "Step 3: Pick the single BEST matching GitHub repository from the provided list (if any match).",
+    "Respond ONLY with valid JSON:",
+    "{",
+    '  "analysis": "concise Bengali diagnosis of the problem and solution",',
+    '  "probableFiles": ["file1.js", "file2.py"],',
+    '  "matchedRepo": "owner/repo or empty string",',
+    '  "confidence": "high | medium | low",',
+    '  "fixInstruction": "concise English/Bengali fix instruction for the Coding/Fix Agent"',
+    "}",
+  ].join("\n");
+
+  const userPrompt = [
+    "User Problem / Caption:",
+    issueText || "Analyze the attached screenshot and identify the problem, probable file, and matching repository.",
+    "",
+    "User's GitHub Repositories:",
+    repoSummary.join("\n") || "(no repositories found)",
+  ].join("\n");
+
+  return callGemini(env, systemPrompt, userPrompt, true, mediaParts);
+}
+
 async function handlePhotoMessage(msg, env) {
   const chatId = msg.chat.id;
   const userId = msg.from ? msg.from.id : 0;
@@ -1123,23 +1160,41 @@ async function handlePhotoMessage(msg, env) {
     return;
   }
 
-  // Otherwise analyze the screenshot standalone in Bengali
-  const analysis = await callGemini(
-    env,
-    "You are an expert debugging engineer. Carefully inspect the screenshot/photo. Reply in clear Bengali covering: (1) কী সমস্যা বা এরর দেখা যাচ্ছে, (2) কোন ফাইল/কোড/লাইনে সমস্যা হতে পারে, (3) ঠিক করার সুনির্দিষ্ট সমাধান।",
-    caption || "এই স্ক্রিনশটে কী সমস্যা হয়েছে এবং কীভাবে ঠিক করব?",
-    false,
-    mediaParts
-  );
-  await sendTelegram(
-    env,
-    chatId,
-    "🖼️ স্ক্রিনশট বিশ্লেষণ\n━━━━━━━━━━━━━━━━━━━━━━━━\n" +
-      analysis +
-      (state.repo
-        ? "\n\nটিপস: সরাসরি " + state.repo + "-তে ফিক্স করতে 🛠️ Problem Fix বাটন চেপে এই স্ক্রিনশটটি আবার পাঠান।"
-        : "\n\nটিপস: সরাসরি রিপোতে ফিক্স করতে 📂 My Repos থেকে একটি রিপো সিলেক্ট করুন।")
-  );
+  // Otherwise diagnose the problem, identify probable files, and AUTO-DETECT the best matching repo!
+  const diag = await autoDetectRepoFromIssue(env, caption, mediaParts);
+  const matchedRepo = (diag && diag.matchedRepo ? String(diag.matchedRepo).trim() : "") || state.repo || "";
+  const shortName = matchedRepo ? (matchedRepo.split("/")[1] || matchedRepo) : "";
+  const filesList = Array.isArray(diag && diag.probableFiles) ? diag.probableFiles : [];
+  const fixInst = (diag && diag.fixInstruction) || caption || (diag && diag.analysis) || "Fix the error shown in the screenshot.";
+
+  if (matchedRepo) {
+    await setUserState(env, chatId, { repo: matchedRepo, mode: "fix", pendingIssue: fixInst });
+  }
+
+  const msgLines = [
+    "🖼️ স্ক্রিনশট বিশ্লেষণ ও অটো-ডিটেক্ট",
+    "━━━━━━━━━━━━━━━━━━━━━━━━",
+    (diag && diag.analysis) || "সমস্যা বিশ্লেষণ করা হয়েছে।",
+    "",
+    filesList.length > 0 ? "📄 সম্ভাব্য ফাইল: " + filesList.join(", ") : "",
+    matchedRepo
+      ? "🎯 অটো-সিলেক্টেড রিপো: " + matchedRepo + " (" + ((diag && diag.confidence) || "medium") + ")"
+      : "🎯 কোনো রিপো অটো-ম্যাচ হয়নি — নিচ থেকে সিলেক্ট করুন।",
+    shortName ? "\nরেডি কমান্ড:\n/fix " + shortName + " " + fixInst.slice(0, 120) : "",
+  ].filter(Boolean);
+
+  const inlineKb = matchedRepo
+    ? {
+        inline_keyboard: [
+          [{ text: "✅ এই রিপোতে অটো ফিক্স করুন (" + shortName + ")", callback_data: "autofix:" + shortName }],
+          [{ text: "📂 অন্য রিপো সিলেক্ট করুন", callback_data: "menu:repos" }],
+        ],
+      }
+    : {
+        inline_keyboard: [[{ text: "📂 রিপো সিলেক্ট করুন", callback_data: "menu:repos" }]],
+      };
+
+  await sendTelegram(env, chatId, msgLines.join("\n"), inlineKb);
 }
 
 // ====== Telegram Document Handler (ZIP / PDF / Any Code File) ======
@@ -1378,6 +1433,21 @@ async function handleCallback(cb, env) {
   await answerCallback(env, cb.id, "⏳ প্রসেস হচ্ছে...");
 
   try {
+    if (data === "menu:repos") {
+      await showReposList(env, chatId);
+      return;
+    }
+
+    if (data.startsWith("autofix:")) {
+      const shortName = data.slice(8);
+      const fullRepo = await resolveRepo(env, shortName);
+      const curState = await getUserState(env, chatId);
+      const task = curState.pendingIssue || "Analyze the repository and fix the most recent reported issue.";
+      await setUserState(env, chatId, { repo: fullRepo, mode: "fix", pendingIssue: "" });
+      await runWriteAgent(env, chatId, fullRepo, task, "fix");
+      return;
+    }
+
     if (data.startsWith("repo:")) {
       const shortName = data.slice(5);
       const fullRepo = await resolveRepo(env, shortName);
@@ -1392,7 +1462,11 @@ async function handleCallback(cb, env) {
           "ভাষা: " + (info.language || "Mixed"),
           info.description ? "বিবরণ: " + info.description : "",
           "",
-          "এখন নিচের স্থায়ী কিবোর্ড থেকে 🛠️ Problem Fix / 💻 Coding Agent / 🧪 Code Review চেপে সরাসরি কাজ শুরু করুন।",
+          "নিচের স্থায়ী কিবোর্ড থেকে সরাসরি বাটন চাপুন অথবা নিচের কমান্ড ব্যবহার করুন:",
+          "/fix " + shortName + " আপনার সমস্যার বিবরণ",
+          "/code " + shortName + " নতুন ফিচারের বিবরণ",
+          "/review " + shortName + " চেক করার বিষয়",
+          "/pr " + shortName + " পরিবর্তনের বিবরণ",
         ]
           .filter(Boolean)
           .join("\n"),
