@@ -1,5 +1,5 @@
-// Cloudflare Worker: Multi-Agent GitHub Studio (6 Specialized Agents + Inline Buttons)
-// Zero KV, Zero dependencies, Zero backticks.
+// Cloudflare Worker: Multi-Agent GitHub Studio Pro
+// Zero dependencies, Zero KV required (optional env.BOT_KV supported for persistent active repo/mode).
 //
 // Required Worker Variables:
 // 1. TELEGRAM_BOT_TOKEN
@@ -8,14 +8,50 @@
 // Optional:
 // - AI_MODEL (default: "gemini-3.5-flash-lite")
 // - ALLOWED_USER_IDS (comma-separated Telegram user IDs)
+// - BOT_KV (optional Cloudflare KV namespace for persistent state across restarts)
 
 const GH = "https://api.github.com";
 
+// Persistent in-memory fallback (works immediately without KV)
+const MEM_STATE = new Map();
+
+// ====== Reply Keyboard Labels ======
+const BTN = {
+  REPOS: "📂 My Repos",
+  ACTIVE: "📌 Active Repo",
+  FIX: "🛠️ Problem Fix",
+  CODE: "💻 Coding Agent",
+  RESEARCH: "🔍 Research",
+  PLAN: "🗺️ Planning",
+  REVIEW: "🧪 Code Review",
+  PR: "🔀 Pull Request",
+  UPLOAD: "📦 Upload ZIP / File",
+  NEW_REPO: "➕ New Repo",
+};
+
+const CORE_CONFIG_FILES = [
+  "package.json",
+  "wrangler.toml",
+  "wrangler.jsonc",
+  "requirements.txt",
+  "pyproject.toml",
+  "tsconfig.json",
+  "Cargo.toml",
+  "go.mod",
+  "composer.json",
+  "pom.xml",
+  "build.gradle",
+  "pubspec.yaml",
+  ".env.example",
+  "Dockerfile",
+];
+
+// ====== Basic Helpers ======
 function ghHeaders(env) {
   return {
     Authorization: "Bearer " + env.GITHUB_TOKEN.trim(),
     Accept: "application/vnd.github+json",
-    "User-Agent": "telegram-multi-agent-studio",
+    "User-Agent": "telegram-multi-agent-studio-pro",
     "X-GitHub-Api-Version": "2022-11-28",
     "Content-Type": "application/json",
   };
@@ -23,14 +59,20 @@ function ghHeaders(env) {
 
 function toBase64(str) {
   const bytes = new TextEncoder().encode(str);
+  return bytesToBase64(bytes);
+}
+
+function bytesToBase64(bytes) {
   let bin = "";
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+  }
   return btoa(bin);
 }
 
 function fromBase64(b64) {
-  const clean = b64.replace(/\s+/g, "");
-  const bin = atob(clean);
+  const bin = atob(b64.replace(/\s+/g, ""));
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return new TextDecoder().decode(bytes);
@@ -39,144 +81,256 @@ function fromBase64(b64) {
 function isAllowedUser(env, userId) {
   const raw = (env.ALLOWED_USER_IDS || "").trim();
   if (!raw) return true;
-  const list = raw.split(",").map(function (s) {
-    return s.trim();
-  });
-  return list.indexOf(String(userId)) !== -1;
+  const list = raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return list.includes(String(userId));
 }
 
+function isLikelyText(bytes) {
+  const limit = Math.min(bytes.length, 4096);
+  for (let i = 0; i < limit; i++) {
+    if (bytes[i] === 0) return false;
+  }
+  return true;
+}
+
+function normalizePath(p) {
+  return String(p || "")
+    .replace(/\\/g, "/")
+    .replace(/^\/+/, "")
+    .replace(/^\.\//, "")
+    .trim();
+}
+
+function isSafeRepoPath(p) {
+  if (!p) return false;
+  if (p.includes("..") || p.startsWith("/")) return false;
+  return true;
+}
+
+function basenameOf(p) {
+  const parts = normalizePath(p).split("/");
+  return parts[parts.length - 1] || "file.txt";
+}
+
+function guessMimeType(fileName) {
+  const ext = (fileName.split(".").pop() || "").toLowerCase();
+  const map = {
+    js: "text/javascript",
+    mjs: "text/javascript",
+    cjs: "text/javascript",
+    ts: "text/plain",
+    tsx: "text/plain",
+    jsx: "text/plain",
+    py: "text/x-python",
+    html: "text/html",
+    htm: "text/html",
+    css: "text/css",
+    json: "application/json",
+    xml: "application/xml",
+    yaml: "text/plain",
+    yml: "text/plain",
+    toml: "text/plain",
+    md: "text/markdown",
+    txt: "text/plain",
+    csv: "text/csv",
+    sql: "text/plain",
+    sh: "text/plain",
+    php: "text/plain",
+    java: "text/plain",
+    kt: "text/plain",
+    go: "text/plain",
+    rs: "text/plain",
+    c: "text/plain",
+    cpp: "text/plain",
+    h: "text/plain",
+    cs: "text/plain",
+    dart: "text/plain",
+    rb: "text/plain",
+    pdf: "application/pdf",
+    zip: "application/zip",
+    png: "image/png",
+    jpg: "image/jpeg",
+    jpeg: "image/jpeg",
+    webp: "image/webp",
+  };
+  return map[ext] || "application/octet-stream";
+}
+
+// ====== User State (Active Repo & Mode) ======
+async function getUserState(env, chatId) {
+  const key = "state:" + String(chatId);
+  if (env.BOT_KV && typeof env.BOT_KV.get === "function") {
+    try {
+      const raw = await env.BOT_KV.get(key);
+      if (raw) return JSON.parse(raw);
+    } catch (_) {}
+  }
+  return MEM_STATE.get(key) || { repo: "", mode: "" };
+}
+
+async function setUserState(env, chatId, patch) {
+  const key = "state:" + String(chatId);
+  const current = await getUserState(env, chatId);
+  const next = {
+    repo: patch.repo !== undefined ? patch.repo : current.repo || "",
+    mode: patch.mode !== undefined ? patch.mode : current.mode || "",
+  };
+  MEM_STATE.set(key, next);
+  if (env.BOT_KV && typeof env.BOT_KV.put === "function") {
+    try {
+      await env.BOT_KV.put(key, JSON.stringify(next));
+    } catch (_) {}
+  }
+  return next;
+}
+
+// ====== Telegram API Helpers ======
 function tgUrl(env, method) {
   return "https://api.telegram.org/bot" + env.TELEGRAM_BOT_TOKEN.trim() + "/" + method;
 }
 
-async function sendTelegram(env, chatId, text, replyMarkup) {
-  const maxLen = 3800;
-  const msg = text.length > maxLen ? text.slice(0, maxLen) + "\n...(truncated)" : text;
-  const payload = {
-    chat_id: chatId,
-    text: msg,
-    disable_web_page_preview: true,
-  };
-  if (replyMarkup) payload.reply_markup = replyMarkup;
-
-  const res = await fetch(tgUrl(env, "sendMessage"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-  if (!res.ok) console.error("sendMessage error:", res.status, await res.text());
-}
-
-async function editTelegram(env, chatId, messageId, text, replyMarkup) {
-  const maxLen = 3800;
-  const msg = text.length > maxLen ? text.slice(0, maxLen) + "\n...(truncated)" : text;
-  const payload = {
-    chat_id: chatId,
-    message_id: messageId,
-    text: msg,
-    disable_web_page_preview: true,
-  };
-  if (replyMarkup) payload.reply_markup = replyMarkup;
-
-  await fetch(tgUrl(env, "editMessageText"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-}
-
-async function answerCallback(env, callbackQueryId, text) {
-  const payload = { callback_query_id: callbackQueryId };
-  if (text) payload.text = text;
-  await fetch(tgUrl(env, "answerCallbackQuery"), {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify(payload),
-  });
-}
-
-// ====== Inline Keyboard Builders ======
-function mainMenuKeyboard() {
+function mainReplyKeyboard() {
   return {
-    inline_keyboard: [
-      [
-        { text: "📂 My Repos", callback_data: "menu:repos" },
-        { text: "➕ New Repo", callback_data: "hint:new" },
-      ],
-      [
-        { text: "🔍 Research Agent", callback_data: "hint:research" },
-        { text: "🗺️ Planning Agent", callback_data: "hint:plan" },
-      ],
-      [
-        { text: "🛠️ Problem Fix", callback_data: "hint:fix" },
-        { text: "💻 Coding Agent", callback_data: "hint:code" },
-      ],
-      [
-        { text: "🧪 Code Review", callback_data: "hint:review" },
-        { text: "🔀 Pull Request", callback_data: "hint:pr" },
-      ],
+    keyboard: [
+      [{ text: BTN.REPOS }, { text: BTN.ACTIVE }],
+      [{ text: BTN.FIX }, { text: BTN.CODE }],
+      [{ text: BTN.RESEARCH }, { text: BTN.PLAN }],
+      [{ text: BTN.REVIEW }, { text: BTN.PR }],
+      [{ text: BTN.UPLOAD }, { text: BTN.NEW_REPO }],
     ],
+    resize_keyboard: true,
+    is_persistent: true,
+    input_field_placeholder: "সমস্যা, কোডের নির্দেশনা, স্ক্রিনশট, PDF বা ZIP পাঠান...",
   };
 }
 
-function repoPanelKeyboard(shortName) {
+function repoInlineActions(shortName) {
   return {
     inline_keyboard: [
       [
         { text: "🌲 File Tree", callback_data: "act:tree:" + shortName },
         { text: "📜 Last Commits", callback_data: "act:log:" + shortName },
       ],
-      [
-        { text: "🔍 Research", callback_data: "tpl:research:" + shortName },
-        { text: "🗺️ Plan", callback_data: "tpl:plan:" + shortName },
-      ],
-      [
-        { text: "🛠️ Fix Bug", callback_data: "tpl:fix:" + shortName },
-        { text: "💻 Write Code", callback_data: "tpl:code:" + shortName },
-      ],
-      [
-        { text: "🧪 Review", callback_data: "tpl:review:" + shortName },
-        { text: "🔀 Open PR", callback_data: "tpl:pr:" + shortName },
-      ],
       [{ text: "📦 Unzip Repo ZIP", callback_data: "act:unzip:" + shortName }],
-      [{ text: "⬅️ Back to Repos", callback_data: "menu:repos" }],
     ],
   };
 }
 
-function mainMenuText() {
+async function sendTelegram(env, chatId, text, replyMarkup) {
+  const str = String(text || "");
+  const limit = 3900;
+  for (let i = 0; i < str.length || i === 0; i += limit) {
+    const chunk = str.slice(i, i + limit) || " ";
+    const isLast = i + limit >= str.length;
+    const body = {
+      chat_id: chatId,
+      text: chunk,
+      disable_web_page_preview: true,
+    };
+    if (isLast && replyMarkup) {
+      body.reply_markup = replyMarkup;
+    } else if (isLast && !replyMarkup) {
+      body.reply_markup = mainReplyKeyboard();
+    }
+    await fetch(tgUrl(env, "sendMessage"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  }
+}
+
+async function sendTelegramDocument(env, chatId, fileName, contentBytesOrString, caption) {
+  const bytes =
+    contentBytesOrString instanceof Uint8Array
+      ? contentBytesOrString
+      : new TextEncoder().encode(String(contentBytesOrString));
+  const form = new FormData();
+  form.append("chat_id", String(chatId));
+  const blob = new Blob([bytes], { type: guessMimeType(fileName) });
+  form.append("document", blob, fileName);
+  if (caption) form.append("caption", String(caption).slice(0, 950));
+  await fetch(tgUrl(env, "sendDocument"), {
+    method: "POST",
+    body: form,
+  });
+}
+
+async function answerCallback(env, callbackQueryId, text) {
+  await fetch(tgUrl(env, "answerCallbackQuery"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ callback_query_id: callbackQueryId, text: text || "" }),
+  });
+}
+
+async function downloadTelegramFile(env, fileId) {
+  const infoRes = await fetch(tgUrl(env, "getFile"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ file_id: fileId }),
+  });
+  const infoData = await infoRes.json();
+  if (!infoData.ok || !infoData.result || !infoData.result.file_path) {
+    throw new Error("Telegram থেকে ফাইল ডাউনলোড লিংক পাওয়া যায়নি।");
+  }
+  const filePath = infoData.result.file_path;
+  const dlUrl =
+    "https://api.telegram.org/file/bot" + env.TELEGRAM_BOT_TOKEN.trim() + "/" + filePath;
+  const fileRes = await fetch(dlUrl);
+  if (!fileRes.ok) {
+    throw new Error("Telegram ফাইল ডাউনলোড ব্যর্থ হয়েছে: " + fileRes.status);
+  }
+  const buf = await fileRes.arrayBuffer();
+  return { filePath: filePath, bytes: new Uint8Array(buf) };
+}
+
+function statusText(state) {
+  const repoLine = state.repo ? "📌 অ্যাক্টিভ রিপো: " + state.repo : "📌 অ্যাক্টিভ রিপো: এখনো সিলেক্ট করা হয়নি";
+  const modeNames = {
+    fix: "🛠️ Problem Fix",
+    code: "💻 Coding Agent",
+    research: "🔍 Research",
+    plan: "🗺️ Planning",
+    review: "🧪 Code Review",
+    pr: "🔀 Pull Request",
+    new_repo: "➕ New Repo",
+  };
+  const modeLine = state.mode
+    ? "🤖 অ্যাক্টিভ মোড: " + (modeNames[state.mode] || state.mode)
+    : "🤖 অ্যাক্টিভ মোড: Auto (বাটন চাপুন অথবা সরাসরি লিখুন)";
+
   return [
-    "✨ GitHub Multi-Agent Studio",
+    "✨ GitHub Multi-Agent Studio Pro",
     "━━━━━━━━━━━━━━━━━━━━━━━━",
-    "আপনার ৬টি স্পেশালিস্ট AI এজেন্ট প্রস্তুত:",
+    repoLine,
+    modeLine,
     "",
-    "🔍 Research  — রিপো বিশ্লেষণ ও তথ্য খোঁজা",
-    "🗺️ Planning  — আর্কিটেকচার ও রোডম্যাপ তৈরি",
-    "🛠️ Problem Fix — বাগ খুঁজে সমাধান ও পুশ",
-    "💻 Coding    — নতুন ফিচার লিখে পুশ",
-    "🧪 Review    — কোড কোয়ালিটি ও সিকিউরিটি চেক",
-    "🔀 PR Agent  — নিরাপদ ব্রাঞ্চে Pull Request",
+    "যা পাঠাতে পারবেন:",
+    "• যেকোনো কোডের সমস্যা / নতুন ফিচারের টেক্সট",
+    "• এররের স্ক্রিনশট / ফটো (অটো অ্যানালাইসিস ও ফিক্স)",
+    "• ZIP ফাইল বা যেকোনো কোড ফাইল (.js, .py, .php, .html, .java ইত্যাদি)",
+    "• PDF ফাইল (স্পেক/ডকুমেন্টেশন দেখে কোড তৈরি বা ফিক্স)",
     "",
-    "নিচের বাটন থেকে শুরু করুন:",
+    "নিচের স্থায়ী কিবোর্ড থেকে মোড বেছে নিন।",
   ].join("\n");
 }
 
 // ====== GitHub API Helpers ======
 async function ghFetch(env, path, options) {
-  const url = path.startsWith("http") ? path : GH + path;
-  const opts = options || {};
-  opts.headers = Object.assign({}, ghHeaders(env), opts.headers || {});
-  const res = await fetch(url, opts);
-  if (!res.ok) {
-    const errText = await res.text();
-    throw new Error("GitHub API " + res.status + ": " + errText.slice(0, 260));
-  }
-  return res.json();
+  const res = await fetch(GH + path, Object.assign({ headers: ghHeaders(env) }, options || {}));
+  const text = await res.text();
+  if (!res.ok) throw new Error("GitHub " + res.status + ": " + text.slice(0, 260));
+  return text ? JSON.parse(text) : {};
 }
 
 async function resolveRepo(env, repoInput) {
-  const clean = repoInput.trim().replace(/^\/+|\/+$/g, "");
-  if (clean.indexOf("/") !== -1) return clean;
+  const clean = String(repoInput || "").trim().replace(/^\/+|\/+$/g, "");
+  if (!clean) throw new Error("রিপোজিটরির নাম দিন (যেমন: my-repo বা owner/my-repo)।");
+  if (clean.includes("/")) return clean;
   const user = await ghFetch(env, "/user");
   return user.login + "/" + clean;
 }
@@ -190,61 +344,105 @@ async function getRecursiveTree(env, fullRepo, branch) {
     env,
     "/repos/" + fullRepo + "/git/trees/" + encodeURIComponent(branch) + "?recursive=1"
   );
-  const items = Array.isArray(data.tree) ? data.tree : [];
-  return items
-    .filter(function (item) {
-      return (
-        item.type === "blob" &&
-        item.path.indexOf("node_modules/") === -1 &&
-        item.path.indexOf(".git/") === -1 &&
-        item.path.indexOf("dist/") === -1
-      );
+  if (!data.tree) return [];
+  return data.tree
+    .filter((item) => {
+      if (item.type !== "blob") return false;
+      if (item.path.includes("node_modules/")) return false;
+      if (item.path.includes(".git/")) return false;
+      if (item.path.includes("dist/")) return false;
+      if (item.path.includes("build/")) return false;
+      return true;
     })
-    .map(function (item) {
-      return { path: item.path, size: item.size || 0 };
-    });
+    .map((item) => ({ path: item.path, size: item.size || 0 }));
 }
 
 async function readFileContent(env, fullRepo, filePath, branch) {
-  const cleanPath = filePath.replace(/^\/+/, "");
-  const encoded = cleanPath.split("/").map(encodeURIComponent).join("/");
+  try {
+    const encoded = normalizePath(filePath).split("/").map(encodeURIComponent).join("/");
+    const data = await ghFetch(
+      env,
+      "/repos/" + fullRepo + "/contents/" + encoded + "?ref=" + encodeURIComponent(branch)
+    );
+    if (!data || !data.content) return null;
+    return fromBase64(data.content);
+  } catch (_) {
+    return null;
+  }
+}
+
+async function readBinaryFileBytes(env, fullRepo, filePath, branch) {
+  const encoded = normalizePath(filePath).split("/").map(encodeURIComponent).join("/");
   const res = await fetch(
     GH + "/repos/" + fullRepo + "/contents/" + encoded + "?ref=" + encodeURIComponent(branch),
     { headers: ghHeaders(env) }
   );
-  if (!res.ok) return null;
+  if (!res.ok) throw new Error("GitHub থেকে ফাইল পড়া যায়নি: " + res.status);
   const data = await res.json();
-  if (!data.content || data.encoding !== "base64") return null;
-  return fromBase64(data.content);
+  if (data.content && data.encoding === "base64") {
+    const bin = atob(data.content.replace(/\s+/g, ""));
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+  if (data.download_url) {
+    const dl = await fetch(data.download_url, {
+      headers: { Authorization: "Bearer " + env.GITHUB_TOKEN.trim() },
+    });
+    if (!dl.ok) throw new Error("ZIP ডাউনলোড ব্যর্থ: " + dl.status);
+    return new Uint8Array(await dl.arrayBuffer());
+  }
+  throw new Error("ফাইলের কনটেন্ট পাওয়া যায়নি।");
 }
 
-async function commitChangesAtomic(env, fullRepo, baseBranch, targetBranch, createNewBranch, changes, commitMessage) {
-  const refData = await ghFetch(
-    env,
-    "/repos/" + fullRepo + "/git/ref/heads/" + encodeURIComponent(baseBranch)
-  );
+async function commitChangesAtomic(
+  env,
+  fullRepo,
+  baseBranch,
+  targetBranch,
+  createNewBranch,
+  changes,
+  commitMessage
+) {
+  const refData = await ghFetch(env, "/repos/" + fullRepo + "/git/ref/heads/" + baseBranch);
   const baseCommitSha = refData.object.sha;
-  const baseCommit = await ghFetch(env, "/repos/" + fullRepo + "/git/commits/" + baseCommitSha);
-  const baseTreeSha = baseCommit.tree.sha;
 
-  const treeEntries = [];
+  if (createNewBranch) {
+    await ghFetch(env, "/repos/" + fullRepo + "/git/refs", {
+      method: "POST",
+      body: JSON.stringify({
+        ref: "refs/heads/" + targetBranch,
+        sha: baseCommitSha,
+      }),
+    });
+  }
+
+  const baseCommit = await ghFetch(env, "/repos/" + fullRepo + "/git/commits/" + baseCommitSha);
+  const treeItems = [];
+
   for (let i = 0; i < changes.length; i++) {
     const ch = changes[i];
-    const cleanPath = ch.path.replace(/^\/+/, "");
+    const cleanPath = normalizePath(ch.path);
+    if (!isSafeRepoPath(cleanPath)) continue;
+
     if (ch.action === "delete") {
-      treeEntries.push({ path: cleanPath, mode: "100644", type: "blob", sha: null });
+      treeItems.push({ path: cleanPath, mode: "100644", type: "blob", sha: null });
     } else {
+      const b64 =
+        ch.encoding === "base64" ? ch.content : toBase64(String(ch.content || ""));
       const blob = await ghFetch(env, "/repos/" + fullRepo + "/git/blobs", {
         method: "POST",
-        body: JSON.stringify({ content: toBase64(ch.content), encoding: "base64" }),
+        body: JSON.stringify({ content: b64, encoding: "base64" }),
       });
-      treeEntries.push({ path: cleanPath, mode: "100644", type: "blob", sha: blob.sha });
+      treeItems.push({ path: cleanPath, mode: "100644", type: "blob", sha: blob.sha });
     }
   }
 
+  if (treeItems.length === 0) throw new Error("কোনো বৈধ ফাইল পরিবর্তনের তালিকা পাওয়া যায়নি।");
+
   const newTree = await ghFetch(env, "/repos/" + fullRepo + "/git/trees", {
     method: "POST",
-    body: JSON.stringify({ base_tree: baseTreeSha, tree: treeEntries }),
+    body: JSON.stringify({ base_tree: baseCommit.tree.sha, tree: treeItems }),
   });
 
   const newCommit = await ghFetch(env, "/repos/" + fullRepo + "/git/commits", {
@@ -256,21 +454,11 @@ async function commitChangesAtomic(env, fullRepo, baseBranch, targetBranch, crea
     }),
   });
 
-  if (createNewBranch) {
-    await ghFetch(env, "/repos/" + fullRepo + "/git/refs", {
-      method: "POST",
-      body: JSON.stringify({ ref: "refs/heads/" + targetBranch, sha: newCommit.sha }),
-    });
-  } else {
-    await ghFetch(
-      env,
-      "/repos/" + fullRepo + "/git/refs/heads/" + encodeURIComponent(targetBranch),
-      {
-        method: "PATCH",
-        body: JSON.stringify({ sha: newCommit.sha, force: false }),
-      }
-    );
-  }
+  await ghFetch(env, "/repos/" + fullRepo + "/git/refs/heads/" + targetBranch, {
+    method: "PATCH",
+    body: JSON.stringify({ sha: newCommit.sha, force: false }),
+  });
+
   return newCommit.sha;
 }
 
@@ -282,19 +470,95 @@ async function openPullRequest(env, fullRepo, headBranch, baseBranch, title, bod
   return pr.html_url;
 }
 
-// ====== Gemini AI Helpers ======
+// ====== Gemini AI Helpers (Text + Vision + PDF) ======
 function parseJsonSafe(raw) {
-  let cleaned = raw.trim();
-  const fence = String.fromCharCode(96, 96, 96);
-  if (cleaned.startsWith(fence)) {
-    const nl = cleaned.indexOf("\n");
-    if (nl !== -1) cleaned = cleaned.slice(nl + 1);
-    if (cleaned.endsWith(fence)) cleaned = cleaned.slice(0, -3);
+  const trimmed = String(raw || "").trim();
+  try {
+    return JSON.parse(trimmed);
+  } catch (_) {
+    const start = trimmed.indexOf("{");
+    const end = trimmed.lastIndexOf("}");
+    if (start !== -1 && end !== -1 && end > start) {
+      return JSON.parse(trimmed.slice(start, end + 1));
+    }
+    throw new Error("AI সঠিক JSON উত্তর দেয়নি।");
   }
-  return JSON.parse(cleaned.trim());
 }
 
-async function callGemini(env, systemPrompt, userPrompt, asJson) {
+function parseCodeBlocks(raw) {
+  const text = String(raw || "");
+  const meta = {
+    rootCause: "",
+    riskLevel: "Low",
+    commitMessage: "",
+    summary: "",
+  };
+  const changes = [];
+
+  const metaMatch = text.match(/<<<META>>>([\s\S]*?)<<<END_META>>>/);
+  if (metaMatch) {
+    const lines = metaMatch[1].split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i].trim();
+      if (line.startsWith("COMMIT:")) meta.commitMessage = line.slice(7).trim();
+      else if (line.startsWith("RISK:")) meta.riskLevel = line.slice(5).trim();
+      else if (line.startsWith("ROOT_CAUSE:")) meta.rootCause = line.slice(11).trim();
+      else if (line.startsWith("SUMMARY:")) meta.summary = line.slice(8).trim();
+    }
+  }
+
+  const fileRegex = /<<<FILE:\s*([^>]+?)>>>\r?\n([\s\S]*?)\r?\n<<<END_FILE>>>/g;
+  let m;
+  while ((m = fileRegex.exec(text)) !== null) {
+    const filePath = normalizePath(m[1]);
+    if (filePath) {
+      changes.push({ path: filePath, action: "upsert", content: m[2] });
+    }
+  }
+
+  const delRegex = /<<<DELETE:\s*([^>]+?)>>>/g;
+  while ((m = delRegex.exec(text)) !== null) {
+    const delPath = normalizePath(m[1]);
+    if (delPath) {
+      changes.push({ path: delPath, action: "delete" });
+    }
+  }
+
+  // Fallback if AI still returned JSON
+  if (changes.length === 0) {
+    try {
+      const j = parseJsonSafe(text);
+      if (Array.isArray(j.changes)) {
+        return {
+          rootCause: j.rootCause || j.analysis || "",
+          riskLevel: j.riskLevel || "Low",
+          commitMessage: j.commitMessage || "",
+          summary: j.summary || j.analysis || "",
+          changes: j.changes,
+        };
+      }
+      if (Array.isArray(j.files)) {
+        return {
+          rootCause: j.analysis || "",
+          riskLevel: "Low",
+          commitMessage: "",
+          summary: j.analysis || "",
+          changes: j.files.map((f) => ({ path: f.path, action: "upsert", content: f.content })),
+        };
+      }
+    } catch (_) {}
+  }
+
+  return {
+    rootCause: meta.rootCause,
+    riskLevel: meta.riskLevel || "Low",
+    commitMessage: meta.commitMessage,
+    summary: meta.summary,
+    changes: changes,
+  };
+}
+
+async function callGemini(env, systemPrompt, userPrompt, asJson, mediaParts) {
   const model = (env.AI_MODEL || "gemini-3.5-flash-lite").trim().replace(/^models\//, "");
   const key = (env.AI_API_KEY || "").trim();
   if (!key) throw new Error("AI_API_KEY সেট করা নেই।");
@@ -305,7 +569,14 @@ async function callGemini(env, systemPrompt, userPrompt, asJson) {
     ":generateContent?key=" +
     key;
 
-  const genConfig = { temperature: 0.25 };
+  const parts = [{ text: String(userPrompt || "") }];
+  if (Array.isArray(mediaParts)) {
+    for (let i = 0; i < mediaParts.length; i++) {
+      parts.push(mediaParts[i]);
+    }
+  }
+
+  const genConfig = { temperature: 0.2, maxOutputTokens: 65536 };
   if (asJson) genConfig.responseMimeType = "application/json";
 
   const res = await fetch(url, {
@@ -313,47 +584,91 @@ async function callGemini(env, systemPrompt, userPrompt, asJson) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents: [{ role: "user", parts: [{ text: userPrompt }] }],
+      contents: [{ role: "user", parts: parts }],
       generationConfig: genConfig,
     }),
   });
-  if (!res.ok) throw new Error("Gemini API " + res.status + ": " + (await res.text()).slice(0, 260));
+
+  if (!res.ok) {
+    throw new Error("Gemini API " + res.status + ": " + (await res.text()).slice(0, 300));
+  }
   const data = await res.json();
   const text =
     data.candidates &&
     data.candidates[0] &&
     data.candidates[0].content &&
     data.candidates[0].content.parts &&
-    data.candidates[0].content.parts[0] &&
-    data.candidates[0].content.parts[0].text;
+    data.candidates[0].content.parts
+      .map((p) => p.text || "")
+      .join("");
   if (!text) throw new Error("Gemini খালি উত্তর দিয়েছে।");
   return asJson ? parseJsonSafe(text) : text;
 }
 
-// Shared helper: scan tree & read top relevant files
+// ====== Improved Reference-Based Context Scanner ======
+function extractMentionedPaths(tree, taskText) {
+  const lower = String(taskText || "").toLowerCase();
+  const matches = [];
+  for (let i = 0; i < tree.length; i++) {
+    const p = tree[i].path;
+    const base = basenameOf(p).toLowerCase();
+    if (lower.includes(p.toLowerCase()) || (base.length >= 4 && lower.includes(base))) {
+      matches.push(p);
+    }
+  }
+  return matches;
+}
+
 async function gatherRepoContext(env, fullRepo, task) {
   const info = await getRepoInfo(env, fullRepo);
   const branch = info.default_branch;
   const tree = await getRecursiveTree(env, fullRepo, branch);
-  const treeList = tree.slice(0, 120).map(function (f) {
-    return f.path + " (" + f.size + "b)";
-  });
+  const treeList = tree.slice(0, 200).map((f) => f.path + " (" + f.size + "b)");
 
-  let selectedPaths = [];
-  if (tree.length > 0) {
-    const plan = await callGemini(
-      env,
-      'You are a lead engineer. Pick up to 6 most relevant files to read for the task. Respond ONLY with JSON: {"filesToRead":["path1"]}',
-      "Repo: " + fullRepo + "\nTask: " + task + "\n\nFiles:\n" + treeList.join("\n"),
-      true
-    );
-    if (Array.isArray(plan.filesToRead)) selectedPaths = plan.filesToRead.slice(0, 6);
+  const pinned = [];
+  // 1. Always include core config files if they exist
+  for (let i = 0; i < CORE_CONFIG_FILES.length; i++) {
+    const target = CORE_CONFIG_FILES[i];
+    const found = tree.find((f) => f.path === target || f.path.endsWith("/" + target));
+    if (found && !pinned.includes(found.path)) pinned.push(found.path);
+  }
+  // 2. Include any files directly mentioned in the error/task/stacktrace
+  const mentioned = extractMentionedPaths(tree, task);
+  for (let i = 0; i < mentioned.length && pinned.length < 7; i++) {
+    if (!pinned.includes(mentioned[i])) pinned.push(mentioned[i]);
+  }
+
+  let selectedPaths = pinned.slice(0, 10);
+
+  // 3. Ask AI to pick additional relevant files up to 10 total
+  if (tree.length > 0 && selectedPaths.length < 10) {
+    try {
+      const plan = await callGemini(
+        env,
+        'You are a Principal Engineer. Pick the most relevant files to inspect so you can accurately understand dependencies and fix the task/error. Respond ONLY with JSON: {"filesToRead":["path1","path2"]}',
+        "Repo: " +
+          fullRepo +
+          "\nTask / Error:\n" +
+          task +
+          "\n\nAlready selected:\n" +
+          selectedPaths.join("\n") +
+          "\n\nRepository File Tree:\n" +
+          treeList.join("\n"),
+        true
+      );
+      if (Array.isArray(plan.filesToRead)) {
+        for (let i = 0; i < plan.filesToRead.length && selectedPaths.length < 10; i++) {
+          const cand = normalizePath(plan.filesToRead[i]);
+          if (cand && !selectedPaths.includes(cand)) selectedPaths.push(cand);
+        }
+      }
+    } catch (_) {}
   }
 
   const fileContext = [];
   for (let i = 0; i < selectedPaths.length; i++) {
     const content = await readFileContent(env, fullRepo, selectedPaths[i], branch);
-    if (content !== null && content.length <= 22000) {
+    if (content !== null && content.length <= 150000) {
       fileContext.push("=== FILE: " + selectedPaths[i] + " ===\n" + content);
     }
   }
@@ -367,7 +682,7 @@ async function gatherRepoContext(env, fullRepo, task) {
 }
 
 // ====== 6 Specialized Agents ======
-async function runReportAgent(env, chatId, fullRepo, instruction, agentType) {
+async function runReportAgent(env, chatId, fullRepo, instruction, agentType, mediaParts) {
   const titles = {
     research: "🔍 Research Agent",
     plan: "🗺️ Planning Agent",
@@ -375,50 +690,53 @@ async function runReportAgent(env, chatId, fullRepo, instruction, agentType) {
   };
   const systemPrompts = {
     research:
-      "You are a Technical Research Agent. Inspect the repository code and answer clearly in Bengali with bullet points: architecture, dependencies, how it works, and risks/findings. Do not invent missing files.",
+      "You are a Principal Technical Research Agent. Inspect the provided repository files, configs, and any attached image/PDF. Reply clearly in Bengali with structured bullet points covering: architecture, dependencies, exact file locations, how the feature works, and risks. Never invent files that aren't in the tree.",
     plan:
-      "You are a Software Architecture Planning Agent. Create a crisp, numbered implementation plan in Bengali covering: files to change/create, steps in order, edge cases, and verification steps.",
+      "You are a Software Architecture Planning Agent. Create a crisp, numbered implementation plan in Bengali covering: exact files to modify/create (with proper extensions), step-by-step order, edge cases, and verification steps. Make it detailed enough that a Coding Agent can execute it directly.",
     review:
-      "You are a Senior Code Review Agent. Audit the repository files strictly for bugs, security issues, edge cases, and code quality. Reply in concise Bengali with severity labels (Critical/High/Medium) and exact file names + fixes.",
+      "You are a Senior Security & Code Review Agent. Audit the repository files strictly for bugs, runtime errors, security issues, missing imports, and edge cases. Reply in concise Bengali with numbered issues (#1, #2, ...) including severity (Critical/High/Medium), exact file path + line/function, root cause, and exact fix suggestion.",
   };
 
-  await sendTelegram(env, chatId, titles[agentType] + " — রিপোজিটরি বিশ্লেষণ করছি...");
+  await sendTelegram(env, chatId, titles[agentType] + " — " + fullRepo + " বিশ্লেষণ করছি...");
   const ctx = await gatherRepoContext(env, fullRepo, instruction);
 
   const userPrompt = [
-    "Repository: " + fullRepo + " (" + ctx.branch + ")",
+    "Repository: " + fullRepo + " (branch: " + ctx.branch + ")",
     "Focus / Question: " + instruction,
     "",
     "File tree:",
     ctx.treeList.join("\n") || "(empty repository)",
     "",
-    "Selected files read:",
+    "Selected files read (" + ctx.selectedPaths.join(", ") + "):",
     ctx.fileContext.join("\n\n") || "(none)",
   ].join("\n");
 
-  const report = await callGemini(env, systemPrompts[agentType], userPrompt, false);
+  const report = await callGemini(env, systemPrompts[agentType], userPrompt, false, mediaParts);
   const shortName = fullRepo.split("/")[1] || fullRepo;
   await sendTelegram(
     env,
     chatId,
     titles[agentType] + " — " + fullRepo + "\n━━━━━━━━━━━━━━━━━━━━━━━━\n" + report,
-    repoPanelKeyboard(shortName)
+    repoInlineActions(shortName)
   );
 }
 
-async function runWriteAgent(env, chatId, fullRepo, instruction, mode) {
+async function runWriteAgent(env, chatId, fullRepo, instruction, mode, mediaParts) {
   const labels = {
     fix: "🛠️ Problem Fix Agent",
     code: "💻 Coding Agent",
     pr: "🔀 Pull Request Agent",
   };
   const roles = {
-    fix: "You are an expert Problem Fix / Debugging Agent. Identify the root cause in existing files and apply the minimal clean fix.",
-    code: "You are a senior Coding Agent. Implement clean, complete, production-ready features matching the repository conventions.",
-    pr: "You are a careful Pull Request Agent. Implement the requested change cleanly so a reviewer can merge it safely.",
+    fix:
+      "You are a Principal Debugging & Problem Fix Agent. Find the EXACT root cause in the repository (or attached screenshot/PDF/error log). Apply the minimal, clean, verified fix without breaking unrelated code or changing working conventions.",
+    code:
+      "You are a Senior Polyglot Coding Agent fluent in ALL programming languages (JavaScript, TypeScript, Python, PHP, Java, Kotlin, Go, Rust, C/C++/C#, Dart/Flutter, HTML, CSS, SQL, Shell, etc.). Implement complete, production-ready code with exact matching file extensions, clean imports, proper error handling, and zero TODO stubs or placeholders.",
+    pr:
+      "You are a careful Pull Request Agent. Implement the requested change cleanly across the exact required files so a reviewer can safely merge the PR.",
   };
 
-  await sendTelegram(env, chatId, labels[mode] + "\n1/3 রিপো স্ক্যান করছি...");
+  await sendTelegram(env, chatId, labels[mode] + "\n1/3 রিপো রেফারেন্স স্ক্যান করছি (" + fullRepo + ")...");
   const ctx = await gatherRepoContext(env, fullRepo, instruction);
 
   await sendTelegram(
@@ -429,97 +747,188 @@ async function runWriteAgent(env, chatId, fullRepo, instruction, mode) {
 
   const systemPrompt = [
     roles[mode],
-    "Never leave placeholders, TODO stubs, or broken imports.",
-    "Respond ONLY with valid JSON:",
-    "{",
-    '  "commitMessage": "conventional commit message",',
-    '  "summary": "short Bengali summary of changes",',
-    '  "changes": [',
-    '    {"path": "relative/path.ext", "action": "upsert", "content": "full file content"},',
-    '    {"path": "old/file.ext", "action": "delete"}',
-    "  ]",
-    "}",
+    "Always write COMPLETE, full, production-ready file contents (unlimited lines and columns; NEVER truncate or use '// ... rest of code').",
+    "Verify syntax, imports, variable names, and exact matching file extensions before responding.",
+    "IMPORTANT: Do NOT wrap code in JSON or markdown fences. Use EXACTLY this raw block format so quotes and backslashes never break:",
+    "<<<META>>>",
+    "COMMIT: conventional commit message",
+    "RISK: Low | Medium | High",
+    "ROOT_CAUSE: short Bengali explanation of root cause or goal",
+    "SUMMARY: short Bengali summary of exact changes made",
+    "<<<END_META>>>",
+    "<<<FILE: relative/path/file.ext>>>",
+    "<RAW FULL FILE CONTENT HERE>",
+    "<<<END_FILE>>>",
+    "(Repeat <<<FILE: ...>>> blocks for every file to create/update. For deletion use: <<<DELETE: old/path.ext>>>)",
   ].join("\n");
 
   const userPrompt = [
     "Repository: " + fullRepo + " (branch: " + ctx.branch + ")",
-    "Task: " + instruction,
+    "Task / Error / Reference:",
+    instruction,
     "",
     "File tree:",
     ctx.treeList.join("\n") || "(empty repository)",
     "",
-    "Existing files read:",
+    "Existing reference files read:",
     ctx.fileContext.join("\n\n") || "(none)",
   ].join("\n");
 
-  const output = await callGemini(env, systemPrompt, userPrompt, true);
+  const rawOutput = await callGemini(env, systemPrompt, userPrompt, false, mediaParts);
+  const output = parseCodeBlocks(rawOutput);
   if (!Array.isArray(output.changes) || output.changes.length === 0) {
     throw new Error("এজেন্ট কোনো ফাইল পরিবর্তনের তালিকা দেয়নি।");
   }
 
-  const commitMessage = output.commitMessage || "feat: update via " + mode + " agent";
-  const changedPaths = output.changes.map(function (c) {
-    return (c.action === "delete" ? "[-] " : "[+] ") + c.path;
+  // Filter & validate paths (self-check)
+  const validChanges = output.changes.filter((c) => {
+    const p = normalizePath(c.path);
+    if (!isSafeRepoPath(p)) return false;
+    if (c.action !== "delete" && (c.content === undefined || c.content === null || String(c.content).trim() === "")) {
+      return false;
+    }
+    c.path = p;
+    return true;
   });
+
+  if (validChanges.length === 0) {
+    throw new Error("বৈধ কোনো ফাইল কনটেন্ট পাওয়া যায়নি।");
+  }
+
+  const commitMessage = output.commitMessage || "fix: update via " + mode + " agent";
+  const changedPaths = validChanges.map((c) => (c.action === "delete" ? "[-] " : "[+] ") + c.path);
 
   await sendTelegram(
     env,
     chatId,
-    labels[mode] + "\n3/3 GitHub-এ কমিট করছি (" + output.changes.length + "টি ফাইল)..."
+    labels[mode] + "\n3/3 GitHub-এ কমিট করছি (" + validChanges.length + "টি ফাইল)..."
   );
 
   const shortName = fullRepo.split("/")[1] || fullRepo;
 
   if (mode === "pr") {
     const branchName = "agent/" + Date.now();
-    await commitChangesAtomic(env, fullRepo, ctx.branch, branchName, true, output.changes, commitMessage);
-    const prUrl = await openPullRequest(
-      env,
-      fullRepo,
-      branchName,
-      ctx.branch,
-      commitMessage,
-      (output.summary || "") + "\n\nChanged files:\n" + changedPaths.join("\n")
-    );
+    await commitChangesAtomic(env, fullRepo, ctx.branch, branchName, true, validChanges, commitMessage);
+    const prBody = [
+      "**Root Cause / Goal:** " + (output.rootCause || instruction),
+      "**Risk Level:** " + (output.riskLevel || "Low"),
+      "",
+      output.summary || "",
+      "",
+      "Changed files:",
+      changedPaths.join("\n"),
+    ].join("\n");
+    const prUrl = await openPullRequest(env, fullRepo, branchName, ctx.branch, commitMessage, prBody);
     await sendTelegram(
       env,
       chatId,
       [
         "✅ Pull Request তৈরি হয়েছে!",
-        "━━━━━━━━━━━━━━━━━━━━━━━━",
-        "Repo: " + fullRepo,
-        "কাজ: " + (output.summary || commitMessage),
-        "ফাইলসমূহ:",
-        changedPaths.join("\n"),
+        "রিপো: " + fullRepo,
+        "ব্রাঞ্চ: " + branchName + " → " + ctx.branch,
+        "কারণ/লক্ষ্য: " + (output.rootCause || "-"),
+        "রিস্ক: " + (output.riskLevel || "Low"),
         "",
-        prUrl,
+        "সারাংশ: " + (output.summary || ""),
+        "ফাইলসমূহ:\n" + changedPaths.join("\n"),
+        "",
+        "PR লিংক: " + prUrl,
       ].join("\n"),
-      repoPanelKeyboard(shortName)
+      repoInlineActions(shortName)
     );
-    return;
+  } else {
+    const sha = await commitChangesAtomic(
+      env,
+      fullRepo,
+      ctx.branch,
+      ctx.branch,
+      false,
+      validChanges,
+      commitMessage
+    );
+    await sendTelegram(
+      env,
+      chatId,
+      [
+        "✅ " + labels[mode] + " সম্পন্ন হয়েছে!",
+        "রিপো: " + fullRepo + " (" + ctx.branch + ")",
+        "Commit: " + sha.slice(0, 7) + " — " + commitMessage,
+        "কারণ/লক্ষ্য: " + (output.rootCause || "-"),
+        "রিস্ক: " + (output.riskLevel || "Low"),
+        "",
+        "সারাংশ: " + (output.summary || ""),
+        "ফাইলসমূহ:\n" + changedPaths.join("\n"),
+        "",
+        "GitHub: https://github.com/" + fullRepo + "/commit/" + sha,
+      ].join("\n"),
+      repoInlineActions(shortName)
+    );
   }
 
-  const sha = await commitChangesAtomic(env, fullRepo, ctx.branch, ctx.branch, false, output.changes, commitMessage);
-  const commitUrl = "https://github.com/" + fullRepo + "/commit/" + sha;
+  // Also send up to 5 created/updated files directly in Telegram with proper extensions
+  const upserts = validChanges.filter((c) => c.action !== "delete").slice(0, 15);
+  for (let i = 0; i < upserts.length; i++) {
+    await sendTelegramDocument(
+      env,
+      chatId,
+      basenameOf(upserts[i].path),
+      String(upserts[i].content),
+      "📄 " + upserts[i].path
+    );
+  }
+}
+
+// Standalone AI Code / Fix Generator (when no active repo is selected or fixing uploaded files/ZIP/PDF)
+async function runStandaloneCodeAgent(env, chatId, instruction, filesContext, mediaParts, modeLabel) {
+  await sendTelegram(env, chatId, (modeLabel || "💻 Coding Agent") + " — বিশ্লেষণ ও কোড তৈরি করছি...");
+
+  const systemPrompt = [
+    "You are a Principal Polyglot Software Engineer fluent in ALL programming languages (JS/TS, Python, PHP, Java, Kotlin, Go, Rust, C/C++/C#, Dart/Flutter, HTML/CSS/SQL, Shell, etc.).",
+    "Analyze the user's request and any attached files, ZIP contents, screenshot, or PDF carefully.",
+    "Always generate COMPLETE, working, production-ready files with exact matching file extensions (unlimited lines and columns; NEVER truncate, NEVER leave TODOs).",
+    "IMPORTANT: Do NOT wrap code in JSON or markdown fences. Use EXACTLY this raw block format:",
+    "<<<META>>>",
+    "SUMMARY: clear Bengali explanation of what was wrong (or built) and exact fixes",
+    "<<<END_META>>>",
+    "<<<FILE: relative/path/file.ext>>>",
+    "<RAW FULL FILE CONTENT HERE>",
+    "<<<END_FILE>>>",
+  ].join("\n");
+
+  const userPrompt = [
+    "User Request / Problem:",
+    instruction || "Analyze the attached content, identify any bugs/errors, and provide fixed complete files.",
+    "",
+    filesContext ? "Attached Files Content:\n" + filesContext : "",
+  ].join("\n");
+
+  const rawOutput = await callGemini(env, systemPrompt, userPrompt, false, mediaParts);
+  const parsed = parseCodeBlocks(rawOutput);
+  const files = parsed.changes.filter((c) => c.action !== "delete").map((c) => ({ path: c.path, content: c.content }));
 
   await sendTelegram(
     env,
     chatId,
-    [
-      "✅ " + labels[mode] + " সম্পন্ন!",
-      "━━━━━━━━━━━━━━━━━━━━━━━━",
-      "Repo: " + fullRepo + " (" + ctx.branch + ")",
-      "কাজ: " + (output.summary || commitMessage),
-      "কমিট: " + commitMessage,
-      "ফাইলসমূহ:",
-      changedPaths.join("\n"),
-      "",
-      commitUrl,
-    ].join("\n"),
-    repoPanelKeyboard(shortName)
+    (modeLabel || "💻 AI Result") +
+      "\n━━━━━━━━━━━━━━━━━━━━━━━━\n" +
+      (parsed.summary || parsed.rootCause || "কাজ সম্পন্ন হয়েছে।") +
+      (files.length > 0 ? "\n\nনিচে ফিক্সড/তৈরি করা ফাইলগুলো দেওয়া হলো (" + files.length + "টি):" : "")
   );
-}
 
+  for (let i = 0; i < Math.min(files.length, 15); i++) {
+    const f = files[i];
+    if (!f || !f.path || f.content === undefined) continue;
+    await sendTelegramDocument(
+      env,
+      chatId,
+      basenameOf(f.path),
+      String(f.content),
+      "📄 " + normalizePath(f.path)
+    );
+  }
+
+  return files;
+}
 
 // ====== Native Zero-Dependency ZIP Extractor (Web Standard DecompressionStream) ======
 async function inflateRawBytes(compressedBytes) {
@@ -576,13 +985,9 @@ async function parseZipFiles(zipBytes) {
     const fileName = nameDecoder.decode(zipBytes.subarray(cdOffset + 46, cdOffset + 46 + nameLen));
     cdOffset += 46 + nameLen + extraLen + commentLen;
 
-    if (!fileName || fileName.endsWith("/") || fileName.indexOf("__MACOSX/") !== -1) {
-      continue;
-    }
+    if (!fileName || fileName.endsWith("/") || fileName.includes("__MACOSX/")) continue;
+    if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) continue;
 
-    if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
-      continue;
-    }
     const lhNameLen = view.getUint16(localHeaderOffset + 26, true);
     const lhExtraLen = view.getUint16(localHeaderOffset + 28, true);
     const dataStart = localHeaderOffset + 30 + lhNameLen + lhExtraLen;
@@ -596,18 +1001,15 @@ async function parseZipFiles(zipBytes) {
     } else {
       throw new Error("অসমর্থিত ZIP কম্প্রেশন মেথড: " + method + " (" + fileName + ")");
     }
-    files.push({ path: fileName.replace(/^\/+/, ""), bytes: rawData });
+    files.push({ path: normalizePath(fileName), bytes: rawData });
   }
 
-  // Strip common single top-level wrapper folder (e.g. "my-proj/src/index.js" -> "src/index.js")
+  // Strip single top-level wrapper folder
   if (files.length > 0) {
     const firstParts = files[0].path.split("/");
     if (firstParts.length > 1) {
       const prefix = firstParts[0] + "/";
-      const allShare = files.every(function (f) {
-        return f.path.startsWith(prefix);
-      });
-      if (allShare) {
+      if (files.every((f) => f.path.startsWith(prefix))) {
         for (let i = 0; i < files.length; i++) {
           files[i].path = files[i].path.slice(prefix.length);
         }
@@ -617,156 +1019,355 @@ async function parseZipFiles(zipBytes) {
   return files;
 }
 
-async function readBinaryFileBytes(env, fullRepo, filePath, branch) {
-  const cleanPath = filePath.replace(/^\/+/, "");
-  const encoded = cleanPath.split("/").map(encodeURIComponent).join("/");
-  const res = await fetch(
-    GH + "/repos/" + fullRepo + "/contents/" + encoded + "?ref=" + encodeURIComponent(branch),
-    { headers: ghHeaders(env) }
-  );
-  if (!res.ok) throw new Error("ZIP ফাইল পড়া যায়নি (" + res.status + "): " + cleanPath);
-  const meta = await res.json();
-  if (meta.content && meta.encoding === "base64") {
-    const bin = atob(meta.content.replace(/\s+/g, ""));
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return bytes;
-  }
-  // Larger files (>1MB) use Git Blobs API
-  if (meta.sha) {
-    const blob = await ghFetch(env, "/repos/" + fullRepo + "/git/blobs/" + meta.sha);
-    const bin = atob(blob.content.replace(/\s+/g, ""));
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
-    return bytes;
-  }
-  throw new Error("ZIP ফাইলের কনটেন্ট পাওয়া যায়নি।");
-}
-
-function bytesToBase64(bytes) {
-  let bin = "";
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(bin);
-}
-
 async function unzipRepoFile(env, chatId, fullRepo, zipPath) {
+  await sendTelegram(env, chatId, "📦 " + fullRepo + " থেকে ZIP ফাইল খুঁজছি...");
   const info = await getRepoInfo(env, fullRepo);
   const branch = info.default_branch;
+  const tree = await getRecursiveTree(env, fullRepo, branch);
 
-  let targetZip = zipPath;
+  let targetZip = normalizePath(zipPath);
   if (!targetZip) {
-    const tree = await getRecursiveTree(env, fullRepo, branch);
-    const found = tree.find(function (f) {
-      return f.path.toLowerCase().endsWith(".zip");
-    });
-    if (!found) throw new Error("এই রিপোজিটরিতে কোনো .zip ফাইল পাওয়া যায়নি।");
+    const found = tree.find((f) => f.path.toLowerCase().endsWith(".zip"));
+    if (!found) {
+      throw new Error("এই রিপোতে কোনো .zip ফাইল পাওয়া যায়নি।");
+    }
     targetZip = found.path;
   }
 
-  await sendTelegram(env, chatId, "📦 " + targetZip + " ডাউনলোড ও আনজিপ করছি...");
+  await sendTelegram(env, chatId, "⏳ ডাউনলোড ও Unzip করছি: " + targetZip);
   const zipBytes = await readBinaryFileBytes(env, fullRepo, targetZip, branch);
   const extracted = await parseZipFiles(zipBytes);
-  if (extracted.length === 0) throw new Error("ZIP ফাইলের ভেতরে কোনো ফাইল পাওয়া যায়নি।");
-  if (extracted.length > 200) {
-    throw new Error("ZIP-এ " + extracted.length + "টি ফাইল আছে (সর্বোচ্চ ২০০টি ফাইল সমর্থিত)।");
+  if (extracted.length === 0) throw new Error("ZIP ফাইলটি খালি।");
+  if (extracted.length > 60) {
+    throw new Error("ZIP-এ অনেক বেশি ফাইল আছে (" + extracted.length + "টি)। সর্বোচ্চ ৬০টি ফাইল সমর্থিত।");
   }
 
-  await sendTelegram(env, chatId, "📤 " + extracted.length + "টি ফাইল GitHub-এ আনজিপ করে কমিট করছি...");
-
-  // Commit all extracted binary/text bytes atomically in ONE commit
-  const refData = await ghFetch(
-    env,
-    "/repos/" + fullRepo + "/git/ref/heads/" + encodeURIComponent(branch)
-  );
-  const baseCommitSha = refData.object.sha;
-  const baseCommit = await ghFetch(env, "/repos/" + fullRepo + "/git/commits/" + baseCommitSha);
-  const baseTreeSha = baseCommit.tree.sha;
-
-  function isLikelyText(bytes) {
-    const checkLen = Math.min(bytes.length, 4096);
-    for (let j = 0; j < checkLen; j++) {
-      if (bytes[j] === 0) return false;
-    }
-    return true;
-  }
-
-  const utf8Decoder = new TextDecoder("utf-8", { fatal: false });
-  const treeEntries = [];
-  let blobCalls = 0;
+  const decoder = new TextDecoder("utf-8");
+  const changes = [];
   for (let i = 0; i < extracted.length; i++) {
     const f = extracted[i];
+    if (f.bytes.length > 4000000) continue;
     if (isLikelyText(f.bytes)) {
-      // Inline UTF-8 content directly in git/trees (uses 0 extra subrequests!)
-      treeEntries.push({
-        path: f.path,
-        mode: "100644",
-        type: "blob",
-        content: utf8Decoder.decode(f.bytes),
-      });
-    } else if (blobCalls < 30) {
-      blobCalls++;
-      const blob = await ghFetch(env, "/repos/" + fullRepo + "/git/blobs", {
-        method: "POST",
-        body: JSON.stringify({ content: bytesToBase64(f.bytes), encoding: "base64" }),
-      });
-      treeEntries.push({ path: f.path, mode: "100644", type: "blob", sha: blob.sha });
+      changes.push({ path: f.path, action: "upsert", content: decoder.decode(f.bytes) });
+    } else {
+      changes.push({ path: f.path, action: "upsert", encoding: "base64", content: bytesToBase64(f.bytes) });
     }
   }
 
-  const newTree = await ghFetch(env, "/repos/" + fullRepo + "/git/trees", {
-    method: "POST",
-    body: JSON.stringify({ base_tree: baseTreeSha, tree: treeEntries }),
-  });
-
-  const newCommit = await ghFetch(env, "/repos/" + fullRepo + "/git/commits", {
-    method: "POST",
-    body: JSON.stringify({
-      message: "chore: extract " + targetZip + " (" + extracted.length + " files)",
-      tree: newTree.sha,
-      parents: [baseCommitSha],
-    }),
-  });
-
-  await ghFetch(
+  await sendTelegram(env, chatId, "⬆️ GitHub-এ " + changes.length + "টি ফাইল কমিট করছি...");
+  const sha = await commitChangesAtomic(
     env,
-    "/repos/" + fullRepo + "/git/refs/heads/" + encodeURIComponent(branch),
-    {
-      method: "PATCH",
-      body: JSON.stringify({ sha: newCommit.sha, force: false }),
-    }
+    fullRepo,
+    branch,
+    branch,
+    false,
+    changes,
+    "chore: extract " + targetZip
   );
-
-  const preview = extracted.slice(0, 25).map(function (f) {
-    return "📄 " + f.path;
-  });
-  if (extracted.length > 25) preview.push("...এবং আরও " + (extracted.length - 25) + "টি ফাইল");
-
-  const shortName = fullRepo.split("/")[1] || fullRepo;
+  const preview = extracted.slice(0, 25).map((f) => "• " + f.path);
   await sendTelegram(
     env,
     chatId,
     [
-      "✅ আনজিপ ও পুশ সম্পন্ন!",
-      "━━━━━━━━━━━━━━━━━━━━━━━━",
-      "Repo: " + fullRepo + " (" + branch + ")",
-      "ZIP: " + targetZip,
-      "মোট ফাইল: " + extracted.length + "টি",
+      "✅ Unzip সম্পন্ন হয়েছে!",
+      "রিপো: " + fullRepo + " (" + branch + ")",
+      "Commit: " + sha.slice(0, 7),
+      "মোট ফাইল: " + changes.length,
       "",
       preview.join("\n"),
+      extracted.length > 25 ? "... এবং আরও " + (extracted.length - 25) + "টি ফাইল" : "",
       "",
-      "https://github.com/" + fullRepo + "/commit/" + newCommit.sha,
-    ].join("\n"),
-    repoPanelKeyboard(shortName)
+      "GitHub: https://github.com/" + fullRepo + "/commit/" + sha,
+    ].join("\n")
   );
 }
 
-// ====== Callback Button Handler ======
+// ====== Telegram Photo / Screenshot Handler ======
+async function handlePhotoMessage(msg, env) {
+  const chatId = msg.chat.id;
+  const userId = msg.from ? msg.from.id : 0;
+  if (!isAllowedUser(env, userId)) {
+    await sendTelegram(env, chatId, "এই বটটি ব্যবহারের অনুমতি আপনার নেই।");
+    return;
+  }
+
+  const caption = (msg.caption || "").trim();
+  const state = await getUserState(env, chatId);
+  const largest = msg.photo[msg.photo.length - 1];
+
+  await sendTelegram(env, chatId, "🖼️ স্ক্রিনশট/ফটো অ্যানালাইসিস করছি...");
+  const dl = await downloadTelegramFile(env, largest.file_id);
+  const mediaParts = [
+    {
+      inline_data: {
+        mime_type: "image/jpeg",
+        data: bytesToBase64(dl.bytes),
+      },
+    },
+  ];
+
+  // If user has active repo & write/report mode, run directly with screenshot attached as reference!
+  if (state.repo && ["fix", "code", "pr"].includes(state.mode)) {
+    const prompt =
+      (caption ? caption + "\n\n" : "") +
+      "Inspect the attached screenshot carefully to identify the exact error, UI issue, or requirement, then fix/implement it in the repository.";
+    await runWriteAgent(env, chatId, state.repo, prompt, state.mode, mediaParts);
+    return;
+  }
+
+  if (state.repo && ["research", "plan", "review"].includes(state.mode)) {
+    const prompt =
+      (caption ? caption + "\n\n" : "") +
+      "Inspect the attached screenshot carefully along with the repository files and answer in Bengali.";
+    await runReportAgent(env, chatId, state.repo, prompt, state.mode, mediaParts);
+    return;
+  }
+
+  // Otherwise analyze the screenshot standalone in Bengali
+  const analysis = await callGemini(
+    env,
+    "You are an expert debugging engineer. Carefully inspect the screenshot/photo. Reply in clear Bengali covering: (1) কী সমস্যা বা এরর দেখা যাচ্ছে, (2) কোন ফাইল/কোড/লাইনে সমস্যা হতে পারে, (3) ঠিক করার সুনির্দিষ্ট সমাধান।",
+    caption || "এই স্ক্রিনশটে কী সমস্যা হয়েছে এবং কীভাবে ঠিক করব?",
+    false,
+    mediaParts
+  );
+  await sendTelegram(
+    env,
+    chatId,
+    "🖼️ স্ক্রিনশট বিশ্লেষণ\n━━━━━━━━━━━━━━━━━━━━━━━━\n" +
+      analysis +
+      (state.repo
+        ? "\n\nটিপস: সরাসরি " + state.repo + "-তে ফিক্স করতে 🛠️ Problem Fix বাটন চেপে এই স্ক্রিনশটটি আবার পাঠান।"
+        : "\n\nটিপস: সরাসরি রিপোতে ফিক্স করতে 📂 My Repos থেকে একটি রিপো সিলেক্ট করুন।")
+  );
+}
+
+// ====== Telegram Document Handler (ZIP / PDF / Any Code File) ======
+async function handleDocumentMessage(msg, env) {
+  const chatId = msg.chat.id;
+  const userId = msg.from ? msg.from.id : 0;
+  if (!isAllowedUser(env, userId)) {
+    await sendTelegram(env, chatId, "এই বটটি ব্যবহারের অনুমতি আপনার নেই।");
+    return;
+  }
+
+  const doc = msg.document;
+  const fileName = doc.file_name || "file.txt";
+  const lowerName = fileName.toLowerCase();
+  const mime = (doc.mime_type || guessMimeType(fileName)).toLowerCase();
+  const caption = (msg.caption || "").trim();
+  const state = await getUserState(env, chatId);
+
+  if (doc.file_size && doc.file_size > 15 * 1024 * 1024) {
+    await sendTelegram(env, chatId, "❌ ফাইলটি অনেক বড় (সর্বোচ্চ ১৫MB)।");
+    return;
+  }
+
+  await sendTelegram(env, chatId, "📥 ফাইল গ্রহণ করেছি: " + fileName + " — প্রসেস করছি...");
+  const dl = await downloadTelegramFile(env, doc.file_id);
+
+  // Case 1: Image sent as document
+  if (mime.startsWith("image/")) {
+    const mediaParts = [{ inline_data: { mime_type: mime, data: bytesToBase64(dl.bytes) } }];
+    if (state.repo && ["fix", "code", "pr"].includes(state.mode)) {
+      await runWriteAgent(
+        env,
+        chatId,
+        state.repo,
+        caption || "Analyze this image and fix the issue in the repository.",
+        state.mode,
+        mediaParts
+      );
+      return;
+    }
+    const analysis = await callGemini(
+      env,
+      "You are an expert debugging engineer. Reply clearly in Bengali explaining what is shown, any errors, and exact fixes.",
+      caption || "এই ছবিটি বিশ্লেষণ করে সমাধান বলো।",
+      false,
+      mediaParts
+    );
+    await sendTelegram(env, chatId, "🖼️ ইমেজ বিশ্লেষণ\n━━━━━━━━━━━━━━━━━━━━━━━━\n" + analysis);
+    return;
+  }
+
+  // Case 2: PDF file
+  if (lowerName.endsWith(".pdf") || mime === "application/pdf") {
+    const mediaParts = [{ inline_data: { mime_type: "application/pdf", data: bytesToBase64(dl.bytes) } }];
+    if (state.repo && ["fix", "code", "pr"].includes(state.mode)) {
+      await runWriteAgent(
+        env,
+        chatId,
+        state.repo,
+        caption || "Follow the attached PDF specification/instructions and implement/fix the repository code.",
+        state.mode,
+        mediaParts
+      );
+      return;
+    }
+    await runStandaloneCodeAgent(
+      env,
+      chatId,
+      caption || "Read this PDF completely and generate the required complete code files (with proper extensions) or fix any issues described in it.",
+      "",
+      mediaParts,
+      "📕 PDF → Code Agent"
+    );
+    return;
+  }
+
+  // Case 3: ZIP archive
+  if (lowerName.endsWith(".zip") || mime === "application/zip") {
+    const extracted = await parseZipFiles(dl.bytes);
+    if (extracted.length === 0) throw new Error("ZIP ফাইলটি খালি।");
+
+    const decoder = new TextDecoder("utf-8");
+    const textEntries = [];
+    const fileListLines = [];
+    let totalChars = 0;
+
+    for (let i = 0; i < extracted.length; i++) {
+      const f = extracted[i];
+      fileListLines.push("• " + f.path + " (" + f.bytes.length + "b)");
+      if (isLikelyText(f.bytes) && f.bytes.length <= 45000 && totalChars < 120000) {
+        const content = decoder.decode(f.bytes);
+        textEntries.push("=== FILE: " + f.path + " ===\n" + content);
+        totalChars += content.length;
+      }
+    }
+
+    const wantsUploadOnly =
+      caption && (caption.toLowerCase().includes("upload only") || caption.toLowerCase().includes("unzip only"));
+
+    if (wantsUploadOnly && state.repo) {
+      const info = await getRepoInfo(env, state.repo);
+      const changes = extracted.slice(0, 60).map((f) =>
+        isLikelyText(f.bytes)
+          ? { path: f.path, action: "upsert", content: decoder.decode(f.bytes) }
+          : { path: f.path, action: "upsert", encoding: "base64", content: bytesToBase64(f.bytes) }
+      );
+      const sha = await commitChangesAtomic(
+        env,
+        state.repo,
+        info.default_branch,
+        info.default_branch,
+        false,
+        changes,
+        "chore: upload and extract " + fileName
+      );
+      await sendTelegram(
+        env,
+        chatId,
+        "✅ ZIP থেকে " +
+          changes.length +
+          "টি ফাইল " +
+          state.repo +
+          "-এ আপলোড হয়েছে!\nCommit: " +
+          sha.slice(0, 7) +
+          "\nhttps://github.com/" +
+          state.repo +
+          "/commit/" +
+          sha
+      );
+      return;
+    }
+
+    // Default for uploaded ZIP: AI inspects, fixes bugs, sends back fixed files (and commits to active repo if in fix/code mode)
+    const files = await runStandaloneCodeAgent(
+      env,
+      chatId,
+      caption ||
+        "Inspect all files in this uploaded ZIP project, identify all bugs/errors/misconfigurations, and return the complete fixed files with exact relative paths and extensions.",
+      "ZIP Contents:\n" + fileListLines.join("\n") + "\n\n" + textEntries.join("\n\n"),
+      null,
+      "📦 ZIP Repair Agent"
+    );
+
+    if (state.repo && files.length > 0 && ["fix", "code", "pr"].includes(state.mode)) {
+      const info = await getRepoInfo(env, state.repo);
+      const branch = info.default_branch;
+      const changes = files.map((f) => ({
+        path: normalizePath(f.path),
+        action: "upsert",
+        content: String(f.content),
+      }));
+      const targetBranch = state.mode === "pr" ? "agent/zip-" + Date.now() : branch;
+      const sha = await commitChangesAtomic(
+        env,
+        state.repo,
+        branch,
+        targetBranch,
+        state.mode === "pr",
+        changes,
+        "fix: repair files from " + fileName
+      );
+      if (state.mode === "pr") {
+        const prUrl = await openPullRequest(
+          env,
+          state.repo,
+          targetBranch,
+          branch,
+          "fix: repair files from " + fileName,
+          "Automated repair from uploaded ZIP: " + fileName
+        );
+        await sendTelegram(env, chatId, "🔀 রিপোতে PR খোলা হয়েছে: " + prUrl);
+      } else {
+        await sendTelegram(
+          env,
+          chatId,
+          "✅ " + state.repo + "-এও ফিক্সড ফাইল কমিট হয়েছে!\nhttps://github.com/" + state.repo + "/commit/" + sha
+        );
+      }
+    }
+    return;
+  }
+
+  // Case 4: Any single code/text/config file
+  if (isLikelyText(dl.bytes)) {
+    const content = new TextDecoder("utf-8").decode(dl.bytes);
+    const files = await runStandaloneCodeAgent(
+      env,
+      chatId,
+      caption ||
+        "Analyze this file (" +
+          fileName +
+          "), find any bugs/errors/improvements, and return the complete fixed file keeping its proper filename and extension.",
+      "=== FILE: " + fileName + " ===\n" + content.slice(0, 80000),
+      null,
+      "📄 File Fix Agent (" + fileName + ")"
+    );
+
+    if (state.repo && files.length > 0 && ["fix", "code", "pr"].includes(state.mode)) {
+      const info = await getRepoInfo(env, state.repo);
+      const changes = files.map((f) => ({
+        path: normalizePath(f.path),
+        action: "upsert",
+        content: String(f.content),
+      }));
+      const sha = await commitChangesAtomic(
+        env,
+        state.repo,
+        info.default_branch,
+        info.default_branch,
+        false,
+        changes,
+        "fix: update " + fileName + " via Telegram"
+      );
+      await sendTelegram(
+        env,
+        chatId,
+        "✅ " + state.repo + "-এ কমিট করা হয়েছে!\nhttps://github.com/" + state.repo + "/commit/" + sha
+      );
+    }
+    return;
+  }
+
+  await sendTelegram(env, chatId, "⚠️ এই বাইনারি ফাইল টাইপটি পড়া যায়নি। টেক্সট, কোড, PDF, ইমেজ বা ZIP ফাইল পাঠান।");
+}
+
+// ====== Callback Button Handler (Only Dynamic Repo Actions) ======
 async function handleCallback(cb, env) {
   const chatId = cb.message.chat.id;
-  const msgId = cb.message.message_id;
   const userId = cb.from ? cb.from.id : 0;
   const data = cb.data || "";
 
@@ -774,51 +1375,28 @@ async function handleCallback(cb, env) {
     await answerCallback(env, cb.id, "অনুমতি নেই।");
     return;
   }
-
-  await answerCallback(env, cb.id, "");
+  await answerCallback(env, cb.id, "⏳ প্রসেস হচ্ছে...");
 
   try {
-    if (data === "menu:home") {
-      await editTelegram(env, chatId, msgId, mainMenuText(), mainMenuKeyboard());
-      return;
-    }
-
-    if (data === "menu:repos") {
-      const repos = await ghFetch(env, "/user/repos?sort=updated&per_page=12");
-      const rows = [];
-      for (let i = 0; i < repos.length; i += 2) {
-        const pair = [];
-        pair.push({
-          text: (repos[i].private ? "🔒 " : "🌐 ") + repos[i].name,
-          callback_data: "repo:" + repos[i].name,
-        });
-        if (repos[i + 1]) {
-          pair.push({
-            text: (repos[i + 1].private ? "🔒 " : "🌐 ") + repos[i + 1].name,
-            callback_data: "repo:" + repos[i + 1].name,
-          });
-        }
-        rows.push(pair);
-      }
-      rows.push([{ text: "⬅️ Main Menu", callback_data: "menu:home" }]);
-      await editTelegram(
-        env,
-        chatId,
-        msgId,
-        "📂 একটি রিপোজিটরি সিলেক্ট করুন:",
-        { inline_keyboard: rows }
-      );
-      return;
-    }
-
     if (data.startsWith("repo:")) {
       const shortName = data.slice(5);
-      await editTelegram(
+      const fullRepo = await resolveRepo(env, shortName);
+      await setUserState(env, chatId, { repo: fullRepo });
+      const info = await getRepoInfo(env, fullRepo);
+      await sendTelegram(
         env,
         chatId,
-        msgId,
-        "📦 Repository: " + shortName + "\n━━━━━━━━━━━━━━━━━━━━━━━━\nএই রিপোজিটরিতে কোন এজেন্ট চালাবেন?",
-        repoPanelKeyboard(shortName)
+        [
+          "✅ অ্যাক্টিভ রিপো সেট হয়েছে: " + fullRepo,
+          "ব্রাঞ্চ: " + info.default_branch,
+          "ভাষা: " + (info.language || "Mixed"),
+          info.description ? "বিবরণ: " + info.description : "",
+          "",
+          "এখন নিচের স্থায়ী কিবোর্ড থেকে 🛠️ Problem Fix / 💻 Coding Agent / 🧪 Code Review চেপে সরাসরি কাজ শুরু করুন।",
+        ]
+          .filter(Boolean)
+          .join("\n"),
+        repoInlineActions(shortName)
       );
       return;
     }
@@ -828,14 +1406,28 @@ async function handleCallback(cb, env) {
       const fullRepo = await resolveRepo(env, shortName);
       const info = await getRepoInfo(env, fullRepo);
       const tree = await getRecursiveTree(env, fullRepo, info.default_branch);
-      const lines = tree.slice(0, 80).map(function (f) {
-        return "📄 " + f.path;
-      });
+      const lines = tree.slice(0, 100).map((f) => "• " + f.path);
       await sendTelegram(
         env,
         chatId,
-        "🌲 " + fullRepo + " (" + info.default_branch + ") — " + tree.length + "টি ফাইল:\n" + (lines.join("\n") || "(খালি)"),
-        repoPanelKeyboard(shortName)
+        "🌲 " + fullRepo + " (" + tree.length + " ফাইল):\n" + (lines.join("\n") || "(খালি)"),
+        repoInlineActions(shortName)
+      );
+      return;
+    }
+
+    if (data.startsWith("act:log:")) {
+      const shortName = data.slice(8);
+      const fullRepo = await resolveRepo(env, shortName);
+      const commits = await ghFetch(env, "/repos/" + fullRepo + "/commits?per_page=8");
+      const lines = commits.map(
+        (c) => "• " + c.sha.slice(0, 7) + " — " + (c.commit.message || "").split("\n")[0]
+      );
+      await sendTelegram(
+        env,
+        chatId,
+        "📜 সাম্প্রতিক কমিট (" + fullRepo + "):\n" + (lines.join("\n") || "(নেই)"),
+        repoInlineActions(shortName)
       );
       return;
     }
@@ -846,66 +1438,47 @@ async function handleCallback(cb, env) {
       await unzipRepoFile(env, chatId, fullRepo, "");
       return;
     }
-
-    if (data.startsWith("act:log:")) {
-      const shortName = data.slice(8);
-      const fullRepo = await resolveRepo(env, shortName);
-      const commits = await ghFetch(env, "/repos/" + fullRepo + "/commits?per_page=5");
-      const lines = commits.map(function (c) {
-        return "• " + c.sha.slice(0, 7) + " — " + c.commit.message.split("\n")[0];
-      });
-      await sendTelegram(
-        env,
-        chatId,
-        "📜 " + fullRepo + " — শেষ ৫টি কমিট:\n" + lines.join("\n"),
-        repoPanelKeyboard(shortName)
-      );
-      return;
-    }
-
-    if (data.startsWith("tpl:")) {
-      const parts = data.split(":");
-      const cmd = parts[1];
-      const shortName = parts[2];
-      const samples = {
-        research: "/research " + shortName + " পুরো প্রোজেক্টের আর্কিটেকচার বিশ্লেষণ করো",
-        plan: "/plan " + shortName + " নতুন ফিচারের জন্য ধাপে ধাপে প্ল্যান দাও",
-        fix: "/fix " + shortName + " এখানে বাগটি ঠিক করো",
-        code: "/code " + shortName + " নতুন একটি সুন্দর পেজ/ফিচার তৈরি করো",
-        review: "/review " + shortName + " সব কোডের সিকিউরিটি ও বাগ রিভিউ করো",
-        pr: "/pr " + shortName + " নিরাপদ ব্রাঞ্চে এই পরিবর্তনটি করে PR খোলো",
-      };
-      await sendTelegram(
-        env,
-        chatId,
-        "কমান্ডটি কপি করে নিজের মতো লিখে পাঠান:\n\n" + (samples[cmd] || "/" + cmd + " " + shortName)
-      );
-      return;
-    }
-
-    if (data.startsWith("hint:")) {
-      const h = data.slice(5);
-      const hints = {
-        new: "নতুন রিপো বানাতে লিখুন:\n/new my-app\n(private চাইলে: /new my-app private)",
-        research: "🔍 Research Agent:\n/research <রিপো> <কী জানতে চান>\nউদাহরণ: /research my-app এই কোড কীভাবে কাজ করে?",
-        plan: "🗺️ Planning Agent:\n/plan <রিপো> <কী বানাতে চান>\nউদাহরণ: /plan my-app লগইন ও ড্যাশবোর্ড যোগ করার প্ল্যান দাও",
-        fix: "🛠️ Problem Fix Agent:\n/fix <রিপো> <সমস্যার বিবরণ>\nউদাহরণ: /fix my-app index.html-এর বাগ ঠিক করো",
-        code: "💻 Coding Agent:\n/code <রিপো> <কী কোড লিখবে>\nউদাহরণ: /code my-app একটি responsive login.html বানাও",
-        review: "🧪 Code Review Agent:\n/review <রিপো> [কোন বিষয়ে রিভিউ]\nউদাহরণ: /review my-app সিকিউরিটি ও বাগ চেক করো",
-        pr: "🔀 Pull Request Agent:\n/pr <রিপো> <কী পরিবর্তন হবে>\nউদাহরণ: /pr my-app ডার্ক মোড যোগ করে PR খোলো",
-      };
-      await sendTelegram(env, chatId, hints[h] || "সাহায্য দেখতে /start পাঠান।");
-    }
   } catch (err) {
-    await sendTelegram(env, chatId, "❌ Error: " + err.message);
+    await sendTelegram(env, chatId, "❌ Error: " + (err instanceof Error ? err.message : String(err)));
   }
 }
 
-// ====== Text Command Handler ======
+// ====== Show Repos Helper ======
+async function showReposList(env, chatId) {
+  const repos = await ghFetch(env, "/user/repos?sort=updated&per_page=14");
+  if (!Array.isArray(repos) || repos.length === 0) {
+    await sendTelegram(env, chatId, "কোনো রিপোজিটরি পাওয়া যায়নি।");
+    return;
+  }
+  const rows = [];
+  for (let i = 0; i < repos.length; i += 2) {
+    const pair = [
+      {
+        text: (repos[i].private ? "🔒 " : "🌐 ") + repos[i].name,
+        callback_data: "repo:" + repos[i].name,
+      },
+    ];
+    if (repos[i + 1]) {
+      pair.push({
+        text: (repos[i + 1].private ? "🔒 " : "🌐 ") + repos[i + 1].name,
+        callback_data: "repo:" + repos[i + 1].name,
+      });
+    }
+    rows.push(pair);
+  }
+  await sendTelegram(
+    env,
+    chatId,
+    "📂 আপনার রিপোজিটরি সিলেক্ট করুন (সিলেক্ট করলে সেটি অ্যাক্টিভ রিপো হয়ে যাবে):",
+    { inline_keyboard: rows }
+  );
+}
+
+// ====== Text Message & Reply Keyboard Handler ======
 async function handleMessage(msg, env) {
   const chatId = msg.chat.id;
   const userId = msg.from ? msg.from.id : 0;
-  const text = msg.text.trim();
+  const text = (msg.text || "").trim();
 
   if (!isAllowedUser(env, userId)) {
     await sendTelegram(env, chatId, "এই বটটি ব্যবহারের অনুমতি আপনার নেই।");
@@ -913,32 +1486,77 @@ async function handleMessage(msg, env) {
   }
 
   try {
+    const state = await getUserState(env, chatId);
+
+    // Commands
     if (text === "/start" || text === "/menu" || text === "/help") {
-      await sendTelegram(env, chatId, mainMenuText(), mainMenuKeyboard());
+      await sendTelegram(env, chatId, statusText(state), mainReplyKeyboard());
       return;
     }
 
-    if (text === "/repos") {
-      const repos = await ghFetch(env, "/user/repos?sort=updated&per_page=12");
-      const rows = [];
-      for (let i = 0; i < repos.length; i += 2) {
-        const pair = [{ text: (repos[i].private ? "🔒 " : "🌐 ") + repos[i].name, callback_data: "repo:" + repos[i].name }];
-        if (repos[i + 1]) {
-          pair.push({ text: (repos[i + 1].private ? "🔒 " : "🌐 ") + repos[i + 1].name, callback_data: "repo:" + repos[i + 1].name });
-        }
-        rows.push(pair);
+    if (text === "/clear") {
+      const cleared = await setUserState(env, chatId, { repo: "", mode: "" });
+      await sendTelegram(env, chatId, "🧹 অ্যাক্টিভ রিপো ও মোড রিসেট করা হয়েছে।\n\n" + statusText(cleared));
+      return;
+    }
+
+    if (text === "/repos" || text === BTN.REPOS) {
+      await showReposList(env, chatId);
+      return;
+    }
+
+    if (text === BTN.ACTIVE) {
+      await sendTelegram(env, chatId, statusText(state), mainReplyKeyboard());
+      return;
+    }
+
+    if (text === BTN.UPLOAD) {
+      await sendTelegram(
+        env,
+        chatId,
+        [
+          "📦 ফাইল / ZIP / PDF / স্ক্রিনশট আপলোড করুন",
+          "• যেকোনো ভাষার কোড ফাইল (.js, .py, .php, .html, .java, .ts, .go ইত্যাদি)",
+          "• প্রজেক্টের .zip ফাইল (ফিক্স করে নতুন ফাইল ফেরত দেবে বা রিপোতে পুশ করবে)",
+          "• স্পেসিফিকেশন PDF ফাইল (পড়ে কোড তৈরি করবে)",
+          "• এররের স্ক্রিনশট (ভিশন AI দিয়ে পড়ে সমাধান করবে)",
+          "",
+          state.repo ? "অ্যাক্টিভ রিপো: " + state.repo : "টিপস: রিপো সিলেক্ট না করলেও সরাসরি ফিক্সড ফাইল ডাউনলোড পাবেন।",
+        ].join("\n")
+      );
+      return;
+    }
+
+    // Mode switch buttons from persistent Reply Keyboard
+    const modeButtons = [
+      { btn: BTN.FIX, mode: "fix", prompt: "🛠️ Problem Fix মোড চালু হয়েছে।\nসমস্যার বিবরণ, এরর লগ, স্ক্রিনশট, কোড ফাইল বা ZIP পাঠান:" },
+      { btn: BTN.CODE, mode: "code", prompt: "💻 Coding Agent মোড চালু হয়েছে।\nযেকোনো ভাষায় কী কোড/ফিচার লিখতে হবে তা লিখুন (অথবা PDF/ফাইল পাঠান):" },
+      { btn: BTN.RESEARCH, mode: "research", prompt: "🔍 Research মোড চালু হয়েছে।\nরিপোজিটরি সম্পর্কে কী জানতে চান লিখুন:" },
+      { btn: BTN.PLAN, mode: "plan", prompt: "🗺️ Planning মোড চালু হয়েছে।\nকী ফিচার বা আর্কিটেকচারের প্ল্যান চান লিখুন:" },
+      { btn: BTN.REVIEW, mode: "review", prompt: "🧪 Code Review মোড চালু হয়েছে।\nকোন অংশ বা পুরো রিপো রিভিউ করতে চান লিখুন:" },
+      { btn: BTN.PR, mode: "pr", prompt: "🔀 Pull Request মোড চালু হয়েছে।\nকোন পরিবর্তন নতুন ব্রাঞ্চে PR করতে চান লিখুন:" },
+      { btn: BTN.NEW_REPO, mode: "new_repo", prompt: "➕ নতুন রিপো তৈরি করতে নাম লিখুন (যেমন: my-app অথবা my-app private):" },
+    ];
+
+    for (let i = 0; i < modeButtons.length; i++) {
+      if (text === modeButtons[i].btn) {
+        const next = await setUserState(env, chatId, { mode: modeButtons[i].mode });
+        const repoNote =
+          modeButtons[i].mode !== "new_repo"
+            ? next.repo
+              ? "\n📌 রিপো: " + next.repo
+              : "\n(কোনো রিপো সিলেক্ট নেই — স্ট্যান্ডঅ্যালোন মোডে ফাইল ফেরত পাবেন, অথবা 📂 My Repos চাপুন)"
+            : "";
+        await sendTelegram(env, chatId, modeButtons[i].prompt + repoNote);
+        return;
       }
-      await sendTelegram(env, chatId, "📂 আপনার রিপোজিটরি সিলেক্ট করুন:", { inline_keyboard: rows });
-      return;
     }
 
-    if (text.startsWith("/unzip ")) {
-      const rest = text.slice(7).trim();
-      const sp = rest.indexOf(" ");
-      const repoArg = sp === -1 ? rest : rest.slice(0, sp);
-      const zipPath = sp === -1 ? "" : rest.slice(sp + 1).trim();
-      const fullRepo = await resolveRepo(env, repoArg);
-      await unzipRepoFile(env, chatId, fullRepo, zipPath);
+    // Explicit slash commands
+    if (text.startsWith("/repo ")) {
+      const fullRepo = await resolveRepo(env, text.slice(6).trim());
+      await setUserState(env, chatId, { repo: fullRepo });
+      await sendTelegram(env, chatId, "✅ অ্যাক্টিভ রিপো সেট হয়েছে: " + fullRepo);
       return;
     }
 
@@ -950,12 +1568,23 @@ async function handleMessage(msg, env) {
         method: "POST",
         body: JSON.stringify({ name: name, auto_init: true, private: isPrivate }),
       });
+      await setUserState(env, chatId, { repo: created.full_name, mode: "code" });
       await sendTelegram(
         env,
         chatId,
-        "✅ নতুন রিপো তৈরি হয়েছে (" + (isPrivate ? "private" : "public") + "):\n" + created.html_url,
-        repoPanelKeyboard(created.name)
+        "✅ নতুন রিপো তৈরি ও অ্যাক্টিভ করা হয়েছে (" + (isPrivate ? "private" : "public") + "):\n" + created.html_url,
+        repoInlineActions(created.name)
       );
+      return;
+    }
+
+    if (text.startsWith("/unzip ")) {
+      const rest = text.slice(7).trim();
+      const sp = rest.indexOf(" ");
+      const repoArg = sp === -1 ? rest : rest.slice(0, sp);
+      const zipPath = sp === -1 ? "" : rest.slice(sp + 1).trim();
+      const fullRepo = await resolveRepo(env, repoArg);
+      await unzipRepoFile(env, chatId, fullRepo, zipPath);
       return;
     }
 
@@ -971,6 +1600,7 @@ async function handleMessage(msg, env) {
         const repoArg = sp === -1 ? rest : rest.slice(0, sp);
         const task = sp === -1 ? "General analysis and recommendations" : rest.slice(sp + 1).trim();
         const fullRepo = await resolveRepo(env, repoArg);
+        await setUserState(env, chatId, { repo: fullRepo, mode: reportCmds[i].type });
         await runReportAgent(env, chatId, fullRepo, task, reportCmds[i].type);
         return;
       }
@@ -985,24 +1615,66 @@ async function handleMessage(msg, env) {
       if (text.startsWith(writeCmds[i].prefix)) {
         const rest = text.slice(writeCmds[i].prefix.length).trim();
         const sp = rest.indexOf(" ");
+        if (sp === -1 && state.repo) {
+          await runWriteAgent(env, chatId, state.repo, rest, writeCmds[i].mode);
+          return;
+        }
         if (sp === -1) {
-          await sendTelegram(env, chatId, "উদাহরণ:\n" + writeCmds[i].prefix + "my-app আপনার নির্দেশনা লিখুন");
+          await runStandaloneCodeAgent(env, chatId, rest, "", null, "💻 Coding Agent");
           return;
         }
         const fullRepo = await resolveRepo(env, rest.slice(0, sp));
         const task = rest.slice(sp + 1).trim();
+        await setUserState(env, chatId, { repo: fullRepo, mode: writeCmds[i].mode });
         await runWriteAgent(env, chatId, fullRepo, task, writeCmds[i].mode);
         return;
       }
     }
 
-    await sendTelegram(env, chatId, mainMenuText(), mainMenuKeyboard());
+    // Natural conversation flow based on active mode
+    if (state.mode === "new_repo") {
+      const parts = text.split(/\s+/);
+      const name = parts[0];
+      const isPrivate = parts[1] === "private";
+      const created = await ghFetch(env, "/user/repos", {
+        method: "POST",
+        body: JSON.stringify({ name: name, auto_init: true, private: isPrivate }),
+      });
+      await setUserState(env, chatId, { repo: created.full_name, mode: "code" });
+      await sendTelegram(
+        env,
+        chatId,
+        "✅ নতুন রিপো তৈরি ও অ্যাক্টিভ করা হয়েছে:\n" + created.html_url,
+        repoInlineActions(created.name)
+      );
+      return;
+    }
+
+    if (state.repo && ["research", "plan", "review"].includes(state.mode)) {
+      await runReportAgent(env, chatId, state.repo, text, state.mode);
+      return;
+    }
+
+    if (state.repo && ["fix", "code", "pr"].includes(state.mode)) {
+      await runWriteAgent(env, chatId, state.repo, text, state.mode);
+      return;
+    }
+
+    if (state.repo) {
+      // Default to fix/code on active repo if user directly pastes a problem
+      await runWriteAgent(env, chatId, state.repo, text, "fix");
+      return;
+    }
+
+    // No active repo -> standalone polyglot coding / debugging agent returning real files!
+    await runStandaloneCodeAgent(env, chatId, text, "", null, "💻 Polyglot Coding Agent");
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
-    await sendTelegram(env, chatId, "❌ Error: " + message, mainMenuKeyboard());
+    await sendTelegram(env, chatId, "❌ Error: " + message, mainReplyKeyboard());
   }
 }
 
+// ====== Cloudflare Worker Entrypoint ======
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
@@ -1026,8 +1698,23 @@ export default {
       const update = await request.json();
       if (update.callback_query) {
         ctx.waitUntil(handleCallback(update.callback_query, env));
-      } else if (update.message && update.message.text) {
-        ctx.waitUntil(handleMessage(update.message, env));
+      } else if (update.message) {
+        const chatId = update.message.chat.id;
+        if (update.message.photo && update.message.photo.length > 0) {
+          ctx.waitUntil(
+            handlePhotoMessage(update.message, env).catch((err) =>
+              sendTelegram(env, chatId, "❌ ফটো প্রসেস এরর: " + (err instanceof Error ? err.message : String(err)), mainReplyKeyboard())
+            )
+          );
+        } else if (update.message.document) {
+          ctx.waitUntil(
+            handleDocumentMessage(update.message, env).catch((err) =>
+              sendTelegram(env, chatId, "❌ ফাইল প্রসেস এরর: " + (err instanceof Error ? err.message : String(err)), mainReplyKeyboard())
+            )
+          );
+        } else if (update.message.text) {
+          ctx.waitUntil(handleMessage(update.message, env));
+        }
       }
       return new Response("ok");
     }
