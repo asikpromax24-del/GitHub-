@@ -1333,8 +1333,8 @@ async function unzipRepoFile(env, chatId, fullRepo, zipPath) {
   const zipBytes = await readBinaryFileBytes(env, fullRepo, targetZip, branch);
   const extracted = await parseZipFiles(zipBytes);
   if (extracted.length === 0) throw new Error("ZIP ফাইলটি খালি।");
-  if (extracted.length > 60) {
-    throw new Error("ZIP-এ অনেক বেশি ফাইল আছে (" + extracted.length + "টি)। সর্বোচ্চ ৬০টি ফাইল সমর্থিত।");
+  if (extracted.length > 250) {
+    throw new Error("ZIP-এ অনেক বেশি ফাইল আছে (" + extracted.length + "টি)। সর্বোচ্চ ২৫০টি ফাইল সমর্থিত।");
   }
 
   const decoder = new TextDecoder("utf-8");
@@ -1687,7 +1687,7 @@ async function handleDocumentMessage(msg, env) {
 
     if (wantsUploadOnly && state.repo) {
       const info = await getRepoInfo(env, state.repo);
-      const changes = extracted.slice(0, 60).map((f) =>
+      const changes = extracted.slice(0, 250).map((f) =>
         isLikelyText(f.bytes)
           ? { path: f.path, action: "upsert", content: decoder.decode(f.bytes) }
           : { path: f.path, action: "upsert", encoding: "base64", content: bytesToBase64(f.bytes) }
@@ -1812,7 +1812,31 @@ async function handleDocumentMessage(msg, env) {
 }
 
 // ====== Callback Button Handler (Only Dynamic Repo Actions) ======
-// ====== Safe File Delete Helpers (Single File & Clear All Files) ======
+// ====== Safe File Delete Helpers (Uses Contents API DELETE — avoids git/trees 404!) ======
+async function deleteFileViaContentsApi(env, fullRepo, branch, filePath, fileSha, message) {
+  const encoded = normalizePath(filePath).split("/").map(encodeURIComponent).join("/");
+  let sha = fileSha;
+  if (!sha) {
+    const info = await ghFetch(
+      env,
+      "/repos/" + fullRepo + "/contents/" + encoded + "?ref=" + encodeURIComponent(branch)
+    );
+    sha = info.sha;
+  }
+  const res = await fetch(GH + "/repos/" + fullRepo + "/contents/" + encoded, {
+    method: "DELETE",
+    headers: ghHeaders(env),
+    body: JSON.stringify({
+      message: message || "chore: delete " + filePath + " via Telegram",
+      sha: sha,
+      branch: branch,
+    }),
+  });
+  const text = await res.text();
+  if (!res.ok) throw new Error("GitHub " + res.status + ": " + text.slice(0, 200));
+  return text ? JSON.parse(text) : {};
+}
+
 async function deleteSingleRepoFile(env, chatId, fullRepo, filePath) {
   const info = await getRepoInfo(env, fullRepo);
   const branch = info.default_branch;
@@ -1827,13 +1851,12 @@ async function deleteSingleRepoFile(env, chatId, fullRepo, filePath) {
   }
   if (!isSafeRepoPath(cleanPath)) throw new Error("বৈধ ফাইল পাথ দিন।");
 
-  const sha = await commitChangesAtomic(
+  await deleteFileViaContentsApi(
     env,
     fullRepo,
     branch,
-    branch,
-    false,
-    [{ path: cleanPath, action: "delete" }],
+    cleanPath,
+    null,
     "chore: delete " + cleanPath + " via Telegram"
   );
   await setUserState(env, chatId, { pendingFile: "" });
@@ -1841,7 +1864,7 @@ async function deleteSingleRepoFile(env, chatId, fullRepo, filePath) {
   await sendTelegram(
     env,
     chatId,
-    "✅ ফাইল ডিলিট হয়েছে: `" + cleanPath + "`\nরিপো: " + fullRepo + "\nCommit: " + sha.slice(0, 7) + "\nhttps://github.com/" + fullRepo + "/commit/" + sha,
+    "✅ ফাইল ডিলিট হয়েছে: `" + cleanPath + "`\nরিপো: " + fullRepo + " (" + branch + ")",
     repoInlineActions(shortName)
   );
 }
@@ -1849,34 +1872,53 @@ async function deleteSingleRepoFile(env, chatId, fullRepo, filePath) {
 async function deleteAllRepoFiles(env, chatId, fullRepo) {
   const info = await getRepoInfo(env, fullRepo);
   const branch = info.default_branch;
-  const tree = await getRecursiveTree(env, fullRepo, branch);
-  if (tree.length === 0) {
+  const data = await ghFetch(
+    env,
+    "/repos/" + fullRepo + "/git/trees/" + encodeURIComponent(branch) + "?recursive=1"
+  );
+  const blobs = (data.tree || []).filter((item) => item.type === "blob");
+  if (blobs.length === 0) {
     await sendTelegram(env, chatId, "ℹ️ " + fullRepo + " রিপোজিটরি ইতিমধ্যেই খালি।");
     return;
   }
 
-  const changes = tree.map((f) => ({ path: f.path, action: "delete" }));
-  const sha = await commitChangesAtomic(
-    env,
-    fullRepo,
-    branch,
-    branch,
-    false,
-    changes,
-    "chore: delete all files (" + changes.length + ") via Telegram"
-  );
+  await sendTelegram(env, chatId, "🗑️ " + fullRepo + " থেকে " + blobs.length + "টি ফাইল ডিলিট করছি...");
+
+  let deleted = 0;
+  const skipped = [];
+
+  // Delete via Contents API so we never hit git/trees 404 when clearing a repo or having workflow files
+  for (let i = 0; i < blobs.length; i++) {
+    const f = blobs[i];
+    try {
+      await deleteFileViaContentsApi(
+        env,
+        fullRepo,
+        branch,
+        f.path,
+        f.sha,
+        "chore: delete " + f.path + " (clear repo)"
+      );
+      deleted++;
+    } catch (err) {
+      skipped.push(f.path);
+    }
+  }
+
   const shortName = fullRepo.split("/")[1] || fullRepo;
-  await sendTelegram(
-    env,
-    chatId,
-    [
-      "✅ " + fullRepo + "-এর সকল ফাইল ডিলিট করা হয়েছে!",
-      "মোট ডিলিট হয়েছে: " + changes.length + "টি ফাইল",
-      "Commit: " + sha.slice(0, 7),
-      "https://github.com/" + fullRepo + "/commit/" + sha,
-    ].join("\n"),
-    repoInlineActions(shortName)
-  );
+  const lines = [
+    deleted > 0 ? "✅ " + fullRepo + "-এর ফাইল ডিলিট সম্পন্ন!" : "❌ কোনো ফাইল ডিলিট করা যায়নি।",
+    "ডিলিট হয়েছে: " + deleted + "টি / মোট: " + blobs.length + "টি",
+  ];
+  if (skipped.length > 0) {
+    lines.push("");
+    lines.push("⚠️ ডিলিট করা যায়নি (" + skipped.length + "টি):");
+    lines.push(skipped.slice(0, 10).map((x) => "• " + x).join("\n"));
+    if (skipped.some((x) => x.startsWith(".github/workflows/"))) {
+      lines.push("(workflow ফাইল ডিলিট করতে GitHub টোকেনে `workflow` পারমিশন লাগবে)");
+    }
+  }
+  await sendTelegram(env, chatId, lines.join("\n"), repoInlineActions(shortName));
 }
 
 async function handleCallback(cb, env) {
