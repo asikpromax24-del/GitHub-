@@ -14,6 +14,7 @@ const GH = "https://api.github.com";
 
 // Persistent in-memory fallback (works immediately without KV)
 const MEM_STATE = new Map();
+const REPO_LOCKS = new Map();
 
 // ====== Reply Keyboard Labels ======
 const BTN = {
@@ -420,9 +421,17 @@ async function commitChangesAtomic(
   changes,
   commitMessage
 ) {
-  const maxAttempts = createNewBranch ? 1 : 3;
+  const lockKey = fullRepo + ":" + targetBranch;
+  const prevLock = REPO_LOCKS.get(lockKey) || Promise.resolve();
+  let releaseLock;
+  const myLock = new Promise((res) => { releaseLock = res; });
+  REPO_LOCKS.set(lockKey, prevLock.then(() => myLock, () => myLock));
+  await prevLock;
+
+  const maxAttempts = createNewBranch ? 1 : 5;
   let lastErr = null;
 
+  try {
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
       const refData = await ghFetch(env, "/repos/" + fullRepo + "/git/ref/heads/" + baseBranch);
@@ -492,6 +501,9 @@ async function commitChangesAtomic(
     }
   }
   throw lastErr || new Error("GitHub commit failed.");
+  } finally {
+    if (releaseLock) releaseLock();
+  }
 }
 
 async function openPullRequest(env, fullRepo, headBranch, baseBranch, title, body) {
