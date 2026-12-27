@@ -70,7 +70,7 @@ async function encryptText(plainText, secret) {
     key,
     encoder.encode(plainText)
   );
-  return `${Buffer.from(iv).toString("base64")}:${Buffer.from(encrypted).toString("base64")}`;
+  return Buffer.from(iv).toString("base64") + ":" + Buffer.from(encrypted).toString("base64");
 }
 
 async function decryptText(payload, secret) {
