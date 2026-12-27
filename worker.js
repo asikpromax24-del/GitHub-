@@ -23,8 +23,9 @@ const BTN = {
   CODE: "💻 Coding Agent",
   RESEARCH: "🔍 Research",
   PLAN: "🗺️ Planning",
-  REVIEW: "🧪 Code Review",
+  REVIEW: "📝 Code Review",
   PR: "🔀 Pull Request",
+  TEST: "🧪 Live Test",
   UPLOAD: "📦 Upload ZIP / File",
   NEW_REPO: "➕ New Repo",
 };
@@ -200,7 +201,8 @@ function mainReplyKeyboard() {
       [{ text: BTN.FIX }, { text: BTN.CODE }],
       [{ text: BTN.RESEARCH }, { text: BTN.PLAN }],
       [{ text: BTN.REVIEW }, { text: BTN.PR }],
-      [{ text: BTN.UPLOAD }, { text: BTN.NEW_REPO }],
+      [{ text: BTN.TEST }, { text: BTN.UPLOAD }],
+      [{ text: BTN.NEW_REPO }],
     ],
     resize_keyboard: true,
     is_persistent: true,
@@ -215,7 +217,10 @@ function repoInlineActions(shortName) {
         { text: "🌲 File Tree", callback_data: "act:tree:" + shortName },
         { text: "📜 Last Commits", callback_data: "act:log:" + shortName },
       ],
-      [{ text: "📦 Unzip Repo ZIP", callback_data: "act:unzip:" + shortName }],
+      [
+        { text: "🧪 Live Test", callback_data: "act:test:" + shortName },
+        { text: "📦 Unzip Repo ZIP", callback_data: "act:unzip:" + shortName },
+      ],
     ],
   };
 }
@@ -296,8 +301,9 @@ function statusText(state) {
     code: "💻 Coding Agent",
     research: "🔍 Research",
     plan: "🗺️ Planning",
-    review: "🧪 Code Review",
+    review: "📝 Code Review",
     pr: "🔀 Pull Request",
+    test: "🧪 Live Test",
     new_repo: "➕ New Repo",
   };
   const modeLine = state.mode
@@ -931,6 +937,263 @@ async function runStandaloneCodeAgent(env, chatId, instruction, filesContext, me
   return files;
 }
 
+// ====== Live Testing Agent (GitHub Actions CI + URL Health Check + AI Dry-Run) ======
+async function runLiveUrlTest(env, chatId, targetUrl) {
+  await sendTelegram(env, chatId, "🧪 Live URL টেস্ট করছি: " + targetUrl);
+  const start = Date.now();
+  try {
+    const res = await fetch(targetUrl, {
+      method: "GET",
+      headers: { "User-Agent": "telegram-github-live-test-agent" },
+    });
+    const elapsed = Date.now() - start;
+    const contentType = res.headers.get("content-type") || "unknown";
+    const bodyText = (await res.text()).slice(0, 600);
+    const ok = res.ok;
+
+    const lines = [
+      (ok ? "✅" : "❌") + " Live URL Health Check",
+      "━━━━━━━━━━━━━━━━━━━━━━━━",
+      "URL: " + targetUrl,
+      "HTTP Status: " + res.status + " " + (res.statusText || ""),
+      "Latency: " + elapsed + " ms",
+      "Content-Type: " + contentType,
+      "",
+      ok ? "রেসপন্স প্রিভিউ:" : "এরর রেসপন্স প্রিভিউ:",
+      bodyText.replace(/\s+/g, " ").slice(0, 350) || "(empty body)",
+    ];
+    await sendTelegram(env, chatId, lines.join("\n"));
+  } catch (err) {
+    const elapsed = Date.now() - start;
+    await sendTelegram(
+      env,
+      chatId,
+      [
+        "❌ Live URL কানেক্ট করা যায়নি",
+        "URL: " + targetUrl,
+        "সময়: " + elapsed + " ms",
+        "কারণ: " + (err instanceof Error ? err.message : String(err)),
+      ].join("\n")
+    );
+  }
+}
+
+async function setupGitHubActionsCI(env, chatId, fullRepo) {
+  await sendTelegram(env, chatId, "⚙️ " + fullRepo + "-এর জন্য GitHub Actions CI সেটআপ করছি...");
+  const info = await getRepoInfo(env, fullRepo);
+  const branch = info.default_branch;
+  const tree = await getRecursiveTree(env, fullRepo, branch);
+  const paths = tree.map((f) => f.path.toLowerCase());
+
+  const hasPy = paths.some((p) => p.endsWith(".py") || p.endsWith("requirements.txt") || p.endsWith("pyproject.toml"));
+  const hasNode = paths.some((p) => p.endsWith("package.json") || p.endsWith(".js") || p.endsWith(".ts"));
+  const hasGo = paths.some((p) => p.endsWith("go.mod"));
+  const hasPhp = paths.some((p) => p.endsWith(".php") || p.endsWith("composer.json"));
+
+  const steps = ["      - uses: actions/checkout@v4"];
+  if (hasPy) {
+    steps.push(
+      "      - name: Setup Python",
+      "        uses: actions/setup-python@v5",
+      "        with:",
+      '          python-version: "3.11"',
+      "      - name: Python Syntax & Import Check",
+      "        run: |",
+      "          if [ -f requirements.txt ]; then pip install -r requirements.txt || true; fi",
+      "          python -m compileall -q ."
+    );
+  }
+  if (hasNode) {
+    steps.push(
+      "      - name: Setup Node.js",
+      "        uses: actions/setup-node@v4",
+      "        with:",
+      '          node-version: "20"',
+      "      - name: Node.js Syntax Check",
+      "        run: |",
+      '          find . -maxdepth 4 -name "*.js" -not -path "./node_modules/*" -print0 | xargs -0 -r -n1 node --check',
+      '          if [ -f package.json ] && grep -q \'"test"\' package.json; then npm test || true; fi'
+    );
+  }
+  if (hasGo) {
+    steps.push(
+      "      - name: Setup Go",
+      "        uses: actions/setup-go@v5",
+      "        with:",
+      '          go-version: "1.22"',
+      "      - name: Go Vet & Build Check",
+      "        run: go vet ./... && go build ./..."
+    );
+  }
+  if (hasPhp) {
+    steps.push(
+      "      - name: PHP Syntax Lint",
+      "        run: find . -maxdepth 4 -name '*.php' -print0 | xargs -0 -r -n1 php -l"
+    );
+  }
+  if (!hasPy && !hasNode && !hasGo && !hasPhp) {
+    steps.push(
+      "      - name: Basic Repo Structure Check",
+      "        run: ls -la"
+    );
+  }
+
+  const workflowYaml = [
+    "name: Live CI Test",
+    "on:",
+    "  push:",
+    "    branches: [" + branch + "]",
+    "  pull_request:",
+    "    branches: [" + branch + "]",
+    "  workflow_dispatch:",
+    "jobs:",
+    "  test:",
+    "    runs-on: ubuntu-latest",
+    "    steps:",
+    steps.join("\n"),
+    "",
+  ].join("\n");
+
+  const sha = await commitChangesAtomic(
+    env,
+    fullRepo,
+    branch,
+    branch,
+    false,
+    [{ path: ".github/workflows/ci-test.yml", action: "upsert", content: workflowYaml }],
+    "ci: add automated GitHub Actions live test workflow"
+  );
+
+  const shortName = fullRepo.split("/")[1] || fullRepo;
+  await sendTelegram(
+    env,
+    chatId,
+    [
+      "✅ GitHub Actions CI সেটআপ সম্পন্ন হয়েছে!",
+      "ফাইল: .github/workflows/ci-test.yml",
+      "Commit: " + sha.slice(0, 7),
+      "",
+      "এখন থেকে প্রতিবার কোড পুশ হলেই GitHub সার্ভারে অটোমেটিক সিনট্যাক্স ও বিল্ড টেস্ট রান হবে।",
+      "রেজাল্ট দেখতে কয়েক সেকেন্ড পর আবার 🧪 Live Test চাপুন।",
+    ].join("\n"),
+    {
+      inline_keyboard: [
+        [{ text: "🧪 টেস্ট স্ট্যাটাস দেখুন", callback_data: "act:test:" + shortName }],
+        [{ text: "📂 Actions পেজ খুলুন", url: "https://github.com/" + fullRepo + "/actions" }],
+      ],
+    }
+  );
+}
+
+async function runLiveTestAgent(env, chatId, fullRepo, focus) {
+  await sendTelegram(env, chatId, "🧪 Live Test Agent — " + fullRepo + " পরীক্ষা করছি (CI + Dry-Run)...");
+  const shortName = fullRepo.split("/")[1] || fullRepo;
+
+  // 1. Check real GitHub Actions CI runs
+  let ciSummaryLines = [];
+  let failedDetail = "";
+  let hasCiWorkflow = false;
+
+  try {
+    const runsData = await ghFetch(env, "/repos/" + fullRepo + "/actions/runs?per_page=3");
+    const runs = Array.isArray(runsData.workflow_runs) ? runsData.workflow_runs : [];
+    if (runs.length > 0) {
+      hasCiWorkflow = true;
+      ciSummaryLines.push("📡 GitHub Actions CI (সর্বশেষ রান):");
+      for (let i = 0; i < runs.length; i++) {
+        const r = runs[i];
+        const icon = r.status !== "completed" ? "⏳" : r.conclusion === "success" ? "✅" : "❌";
+        ciSummaryLines.push(
+          icon + " " + (r.name || "CI") + " [" + (r.head_branch || "") + "] — " + (r.conclusion || r.status)
+        );
+        if (i === 0 && r.conclusion === "failure") {
+          try {
+            const jobsData = await ghFetch(env, "/repos/" + fullRepo + "/actions/runs/" + r.id + "/jobs");
+            const failedJobs = (jobsData.jobs || []).filter((j) => j.conclusion === "failure");
+            const failedSteps = [];
+            for (let j = 0; j < failedJobs.length; j++) {
+              const steps = (failedJobs[j].steps || []).filter((st) => st.conclusion === "failure");
+              for (let k = 0; k < steps.length; k++) {
+                failedSteps.push(failedJobs[j].name + " → " + steps[k].name);
+              }
+            }
+            if (failedSteps.length > 0) {
+              failedDetail = "GitHub Actions CI failed at: " + failedSteps.join(", ") + " (" + r.html_url + ")";
+              ciSummaryLines.push("   ↳ ফেইলড স্টেপ: " + failedSteps.join(", "));
+            } else {
+              failedDetail = "GitHub Actions CI run failed: " + r.html_url;
+            }
+          } catch (_) {
+            failedDetail = "GitHub Actions CI run failed: " + r.html_url;
+          }
+        }
+      }
+    } else {
+      ciSummaryLines.push("📡 GitHub Actions CI: এখনো কোনো রান পাওয়া যায়নি (নিচের বাটনে চাপলে অটো-সেটআপ হবে)।");
+    }
+  } catch (err) {
+    ciSummaryLines.push("📡 GitHub Actions CI চেক করা যায়নি: " + (err instanceof Error ? err.message : String(err)));
+  }
+
+  // 2. AI Static Dry-Run Test (trace imports, syntax, missing env vars, runtime errors)
+  const ctx = await gatherRepoContext(env, fullRepo, focus || "syntax error import bug crash runtime test");
+  const systemPrompt = [
+    "You are a Senior QA & Live Test Automation Engineer.",
+    "Perform a strict static dry-run test across all provided repository files.",
+    "Trace: (1) syntax errors / unclosed brackets, (2) missing or broken imports/packages, (3) undefined variables/functions, (4) invalid JSON/TOML/YAML configs, (5) missing environment variables, (6) obvious runtime crashes.",
+    "Respond ONLY with valid JSON:",
+    "{",
+    '  "status": "PASS | WARNING | FAIL",',
+    '  "report": "concise Bengali QA report listing PASS/FAIL checks with exact file names",',
+    '  "fixInstruction": "exact fix instruction if WARNING/FAIL, else empty string"',
+    "}",
+  ].join("\n");
+
+  const userPrompt = [
+    "Repository: " + fullRepo + " (branch: " + ctx.branch + ")",
+    "Focus: " + (focus || "Full smoke test & runtime verification"),
+    failedDetail ? "Recent CI Failure: " + failedDetail : "",
+    "",
+    "File tree:",
+    ctx.treeList.join("\n") || "(empty)",
+    "",
+    "Files read:",
+    ctx.fileContext.join("\n\n") || "(none)",
+  ].join("\n");
+
+  const qa = await callGemini(env, systemPrompt, userPrompt, true);
+  const qaStatus = (qa && qa.status) || "WARNING";
+  const qaIcon = qaStatus === "PASS" ? "✅" : qaStatus === "FAIL" ? "❌" : "⚠️";
+  const combinedFix = [failedDetail, (qa && qa.fixInstruction) || ""].filter(Boolean).join("\n");
+
+  if (combinedFix) {
+    await setUserState(env, chatId, { repo: fullRepo, mode: "fix", pendingIssue: combinedFix });
+  }
+
+  const finalMsg = [
+    "🧪 Live Test রিপোর্ট — " + fullRepo,
+    "━━━━━━━━━━━━━━━━━━━━━━━━",
+    ciSummaryLines.join("\n"),
+    "",
+    qaIcon + " AI Dry-Run স্ট্যাটাস: " + qaStatus,
+    (qa && qa.report) || "কোনো বিস্তারিত রিপোর্ট পাওয়া যায়নি।",
+    "",
+    "টিপস: কোনো লাইভ URL চেক করতে চাইলে সরাসরি লিংক পাঠান (যেমন: https://example.com)।",
+  ].join("\n");
+
+  const buttons = [];
+  if (combinedFix) {
+    buttons.push([{ text: "🛠️ সমস্যা অটো-ফিক্স করুন (" + shortName + ")", callback_data: "autofix:" + shortName }]);
+  }
+  if (!hasCiWorkflow) {
+    buttons.push([{ text: "⚙️ GitHub Actions CI সেটআপ করুন", callback_data: "ci:setup:" + shortName }]);
+  } else {
+    buttons.push([{ text: "📂 Actions পেজ খুলুন", url: "https://github.com/" + fullRepo + "/actions" }]);
+  }
+
+  await sendTelegram(env, chatId, finalMsg, { inline_keyboard: buttons });
+}
+
 // ====== Native Zero-Dependency ZIP Extractor (Web Standard DecompressionStream) ======
 async function inflateRawBytes(compressedBytes) {
   const ds = new DecompressionStream("deflate-raw");
@@ -1475,6 +1738,21 @@ async function handleCallback(cb, env) {
       return;
     }
 
+    if (data.startsWith("act:test:")) {
+      const shortName = data.slice(9);
+      const fullRepo = await resolveRepo(env, shortName);
+      await setUserState(env, chatId, { repo: fullRepo, mode: "test" });
+      await runLiveTestAgent(env, chatId, fullRepo, "");
+      return;
+    }
+
+    if (data.startsWith("ci:setup:")) {
+      const shortName = data.slice(9);
+      const fullRepo = await resolveRepo(env, shortName);
+      await setupGitHubActionsCI(env, chatId, fullRepo);
+      return;
+    }
+
     if (data.startsWith("act:tree:")) {
       const shortName = data.slice(9);
       const fullRepo = await resolveRepo(env, shortName);
@@ -1609,6 +1887,7 @@ async function handleMessage(msg, env) {
       { btn: BTN.PLAN, mode: "plan", prompt: "🗺️ Planning মোড চালু হয়েছে।\nকী ফিচার বা আর্কিটেকচারের প্ল্যান চান লিখুন:" },
       { btn: BTN.REVIEW, mode: "review", prompt: "🧪 Code Review মোড চালু হয়েছে।\nকোন অংশ বা পুরো রিপো রিভিউ করতে চান লিখুন:" },
       { btn: BTN.PR, mode: "pr", prompt: "🔀 Pull Request মোড চালু হয়েছে।\nকোন পরিবর্তন নতুন ব্রাঞ্চে PR করতে চান লিখুন:" },
+      { btn: BTN.TEST, mode: "test", prompt: "🧪 Live Test মোড চালু হয়েছে।\n• অ্যাক্টিভ রিপো টেস্ট করতে যেকোনো কিছু লিখুন (যেমন: run)\n• লাইভ ওয়েবসাইট/বট URL টেস্ট করতে সরাসরি লিংক পাঠান (https://...)" },
       { btn: BTN.NEW_REPO, mode: "new_repo", prompt: "➕ নতুন রিপো তৈরি করতে নাম লিখুন (যেমন: my-app অথবা my-app private):" },
     ];
 
@@ -1659,6 +1938,29 @@ async function handleMessage(msg, env) {
       const zipPath = sp === -1 ? "" : rest.slice(sp + 1).trim();
       const fullRepo = await resolveRepo(env, repoArg);
       await unzipRepoFile(env, chatId, fullRepo, zipPath);
+      return;
+    }
+
+    if (text === "/test" || text.startsWith("/test ")) {
+      const arg = text === "/test" ? "" : text.slice(6).trim();
+      if (/^https?:\/\//i.test(arg)) {
+        await runLiveUrlTest(env, chatId, arg);
+        return;
+      }
+      if (arg) {
+        const sp = arg.indexOf(" ");
+        const repoArg = sp === -1 ? arg : arg.slice(0, sp);
+        const focus = sp === -1 ? "" : arg.slice(sp + 1).trim();
+        const fullRepo = await resolveRepo(env, repoArg);
+        await setUserState(env, chatId, { repo: fullRepo, mode: "test" });
+        await runLiveTestAgent(env, chatId, fullRepo, focus);
+        return;
+      }
+      if (state.repo) {
+        await runLiveTestAgent(env, chatId, state.repo, "");
+        return;
+      }
+      await sendTelegram(env, chatId, "উদাহরণ:\n/test my-repo\n/test https://your-live-url.com");
       return;
     }
 
@@ -1721,6 +2023,19 @@ async function handleMessage(msg, env) {
         "✅ নতুন রিপো তৈরি ও অ্যাক্টিভ করা হয়েছে:\n" + created.html_url,
         repoInlineActions(created.name)
       );
+      return;
+    }
+
+    if (state.mode === "test") {
+      if (/^https?:\/\//i.test(text)) {
+        await runLiveUrlTest(env, chatId, text);
+        return;
+      }
+      if (state.repo) {
+        await runLiveTestAgent(env, chatId, state.repo, text);
+        return;
+      }
+      await sendTelegram(env, chatId, "লাইভ টেস্ট করতে প্রথমে 📂 My Repos থেকে একটি রিপো সিলেক্ট করুন অথবা https://... URL পাঠান।");
       return;
     }
 
