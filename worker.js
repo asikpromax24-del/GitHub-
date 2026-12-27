@@ -17,6 +17,7 @@ const MEM_STATE = new Map();
 
 // ====== Reply Keyboard Labels ======
 const BTN = {
+  PROMPT: "✍️ Write Prompt",
   REPOS: "📂 My Repos",
   ACTIVE: "📌 Active Repo",
   FIX: "🛠️ Problem Fix",
@@ -170,7 +171,7 @@ async function getUserState(env, chatId) {
       if (raw) return JSON.parse(raw);
     } catch (_) {}
   }
-  return MEM_STATE.get(key) || { repo: "", mode: "", pendingIssue: "", pendingFile: "" };
+  return MEM_STATE.get(key) || { repo: "", mode: "", pendingIssue: "", pendingFile: "", draftPrompt: "", draftAgent: "" };
 }
 
 async function setUserState(env, chatId, patch) {
@@ -181,6 +182,8 @@ async function setUserState(env, chatId, patch) {
     mode: patch.mode !== undefined ? patch.mode : current.mode || "",
     pendingIssue: patch.pendingIssue !== undefined ? patch.pendingIssue : current.pendingIssue || "",
     pendingFile: patch.pendingFile !== undefined ? patch.pendingFile : current.pendingFile || "",
+    draftPrompt: patch.draftPrompt !== undefined ? patch.draftPrompt : current.draftPrompt || "",
+    draftAgent: patch.draftAgent !== undefined ? patch.draftAgent : current.draftAgent || "",
   };
   MEM_STATE.set(key, next);
   if (env.BOT_KV && typeof env.BOT_KV.put === "function") {
@@ -199,12 +202,13 @@ function tgUrl(env, method) {
 function mainReplyKeyboard() {
   return {
     keyboard: [
-      [{ text: BTN.REPOS }, { text: BTN.ACTIVE }],
-      [{ text: BTN.FIX }, { text: BTN.CODE }],
-      [{ text: BTN.RESEARCH }, { text: BTN.PLAN }],
-      [{ text: BTN.REVIEW }, { text: BTN.PR }],
-      [{ text: BTN.TEST }, { text: BTN.UPLOAD }],
-      [{ text: BTN.REPLACE }, { text: BTN.NEW_REPO }],
+      [{ text: BTN.PROMPT }, { text: BTN.REPOS }],
+      [{ text: BTN.ACTIVE }, { text: BTN.FIX }],
+      [{ text: BTN.CODE }, { text: BTN.RESEARCH }],
+      [{ text: BTN.PLAN }, { text: BTN.REVIEW }],
+      [{ text: BTN.PR }, { text: BTN.TEST }],
+      [{ text: BTN.UPLOAD }, { text: BTN.REPLACE }],
+      [{ text: BTN.NEW_REPO }],
     ],
     resize_keyboard: true,
     is_persistent: true,
@@ -307,6 +311,7 @@ function statusText(state) {
     review: "📝 Code Review",
     pr: "🔀 Pull Request",
     test: "🧪 Live Test",
+    prompt_draft: "✍️ Write Prompt",
     replace: "🔁 Replace File",
     new_repo: "➕ New Repo",
   };
@@ -415,62 +420,78 @@ async function commitChangesAtomic(
   changes,
   commitMessage
 ) {
-  const refData = await ghFetch(env, "/repos/" + fullRepo + "/git/ref/heads/" + baseBranch);
-  const baseCommitSha = refData.object.sha;
+  const maxAttempts = createNewBranch ? 1 : 3;
+  let lastErr = null;
 
-  if (createNewBranch) {
-    await ghFetch(env, "/repos/" + fullRepo + "/git/refs", {
-      method: "POST",
-      body: JSON.stringify({
-        ref: "refs/heads/" + targetBranch,
-        sha: baseCommitSha,
-      }),
-    });
-  }
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const refData = await ghFetch(env, "/repos/" + fullRepo + "/git/ref/heads/" + baseBranch);
+      const baseCommitSha = refData.object.sha;
 
-  const baseCommit = await ghFetch(env, "/repos/" + fullRepo + "/git/commits/" + baseCommitSha);
-  const treeItems = [];
+      if (createNewBranch && attempt === 1) {
+        await ghFetch(env, "/repos/" + fullRepo + "/git/refs", {
+          method: "POST",
+          body: JSON.stringify({
+            ref: "refs/heads/" + targetBranch,
+            sha: baseCommitSha,
+          }),
+        });
+      }
 
-  for (let i = 0; i < changes.length; i++) {
-    const ch = changes[i];
-    const cleanPath = normalizePath(ch.path);
-    if (!isSafeRepoPath(cleanPath)) continue;
+      const baseCommit = await ghFetch(env, "/repos/" + fullRepo + "/git/commits/" + baseCommitSha);
+      const treeItems = [];
 
-    if (ch.action === "delete") {
-      treeItems.push({ path: cleanPath, mode: "100644", type: "blob", sha: null });
-    } else {
-      const b64 =
-        ch.encoding === "base64" ? ch.content : toBase64(String(ch.content || ""));
-      const blob = await ghFetch(env, "/repos/" + fullRepo + "/git/blobs", {
+      for (let i = 0; i < changes.length; i++) {
+        const ch = changes[i];
+        const cleanPath = normalizePath(ch.path);
+        if (!isSafeRepoPath(cleanPath)) continue;
+
+        if (ch.action === "delete") {
+          treeItems.push({ path: cleanPath, mode: "100644", type: "blob", sha: null });
+        } else {
+          const b64 =
+            ch.encoding === "base64" ? ch.content : toBase64(String(ch.content || ""));
+          const blob = await ghFetch(env, "/repos/" + fullRepo + "/git/blobs", {
+            method: "POST",
+            body: JSON.stringify({ content: b64, encoding: "base64" }),
+          });
+          treeItems.push({ path: cleanPath, mode: "100644", type: "blob", sha: blob.sha });
+        }
+      }
+
+      if (treeItems.length === 0) throw new Error("কোনো বৈধ ফাইল পরিবর্তনের তালিকা পাওয়া যায়নি।");
+
+      const newTree = await ghFetch(env, "/repos/" + fullRepo + "/git/trees", {
         method: "POST",
-        body: JSON.stringify({ content: b64, encoding: "base64" }),
+        body: JSON.stringify({ base_tree: baseCommit.tree.sha, tree: treeItems }),
       });
-      treeItems.push({ path: cleanPath, mode: "100644", type: "blob", sha: blob.sha });
+
+      const newCommit = await ghFetch(env, "/repos/" + fullRepo + "/git/commits", {
+        method: "POST",
+        body: JSON.stringify({
+          message: commitMessage,
+          tree: newTree.sha,
+          parents: [baseCommitSha],
+        }),
+      });
+
+      await ghFetch(env, "/repos/" + fullRepo + "/git/refs/heads/" + targetBranch, {
+        method: "PATCH",
+        body: JSON.stringify({ sha: newCommit.sha, force: false }),
+      });
+
+      return newCommit.sha;
+    } catch (err) {
+      lastErr = err;
+      const em = err instanceof Error ? err.message : String(err);
+      if (attempt < maxAttempts && (em.includes("422") || em.includes("Reference cannot be updated") || em.includes("fast forward"))) {
+        await new Promise((r) => setTimeout(r, 300 * attempt));
+        continue;
+      }
+      throw err;
     }
   }
-
-  if (treeItems.length === 0) throw new Error("কোনো বৈধ ফাইল পরিবর্তনের তালিকা পাওয়া যায়নি।");
-
-  const newTree = await ghFetch(env, "/repos/" + fullRepo + "/git/trees", {
-    method: "POST",
-    body: JSON.stringify({ base_tree: baseCommit.tree.sha, tree: treeItems }),
-  });
-
-  const newCommit = await ghFetch(env, "/repos/" + fullRepo + "/git/commits", {
-    method: "POST",
-    body: JSON.stringify({
-      message: commitMessage,
-      tree: newTree.sha,
-      parents: [baseCommitSha],
-    }),
-  });
-
-  await ghFetch(env, "/repos/" + fullRepo + "/git/refs/heads/" + targetBranch, {
-    method: "PATCH",
-    body: JSON.stringify({ sha: newCommit.sha, force: false }),
-  });
-
-  return newCommit.sha;
+  throw lastErr || new Error("GitHub commit failed.");
 }
 
 async function openPullRequest(env, fullRepo, headBranch, baseBranch, title, body) {
@@ -1933,6 +1954,130 @@ async function handleCallback(cb, env) {
   await answerCallback(env, cb.id, "⏳ প্রসেস হচ্ছে...");
 
   try {
+    if (data === "prompt:clear") {
+      await setUserState(env, chatId, { mode: "", draftPrompt: "", draftAgent: "" });
+      await sendTelegram(env, chatId, "🧹 প্রম্পট ড্রাফট মুছে ফেলা হয়েছে।", mainReplyKeyboard());
+      return;
+    }
+
+    if (data === "prompt:more") {
+      await setUserState(env, chatId, { mode: "prompt_draft" });
+      await sendTelegram(env, chatId, "✍️ প্রম্পটের বাকি অংশ পাঠাতে থাকুন। শেষ হলে আবার **✅ শেষ! এজেন্ট বাছুন** চাপুন।");
+      return;
+    }
+
+    if (data === "prompt:pickagent") {
+      const cur = await getUserState(env, chatId);
+      if (!cur.draftPrompt || !cur.draftPrompt.trim()) {
+        await sendTelegram(env, chatId, "⚠️ কোনো প্রম্পট এখনো লেখা হয়নি। প্রথমে প্রম্পট লিখে পাঠান।");
+        return;
+      }
+      await sendTelegram(
+        env,
+        chatId,
+        [
+          "🤖 প্রম্পট সংরক্ষিত হয়েছে (" + cur.draftPrompt.length + " অক্ষর)।",
+          "এখন কোন AI এজেন্ট দিয়ে কাজ করাতে চান সিলেক্ট করুন:",
+        ].join("\n"),
+        {
+          inline_keyboard: [
+            [
+              { text: "🛠️ Problem Fix", callback_data: "pagent:fix" },
+              { text: "💻 Coding Agent", callback_data: "pagent:code" },
+            ],
+            [
+              { text: "🔍 Research", callback_data: "pagent:research" },
+              { text: "🗺️ Planning", callback_data: "pagent:plan" },
+            ],
+            [
+              { text: "📝 Code Review", callback_data: "pagent:review" },
+              { text: "🔀 Pull Request", callback_data: "pagent:pr" },
+            ],
+            [{ text: "🧪 Live Test", callback_data: "pagent:test" }],
+            [
+              { text: "⬅️ আরও লিখুন", callback_data: "prompt:more" },
+              { text: "🧹 বাতিল", callback_data: "prompt:clear" },
+            ],
+          ],
+        }
+      );
+      return;
+    }
+
+    if (data.startsWith("pagent:")) {
+      const chosenAgent = data.slice(7);
+      const cur = await getUserState(env, chatId);
+      if (!cur.draftPrompt || !cur.draftPrompt.trim()) {
+        await sendTelegram(env, chatId, "⚠️ কোনো প্রম্পট পাওয়া যায়নি। ✍️ Write Prompt চেপে আবার লিখুন।");
+        return;
+      }
+      await setUserState(env, chatId, { draftAgent: chosenAgent });
+
+      const repos = await ghFetch(env, "/user/repos?sort=updated&per_page=14");
+      const rows = [];
+      if (cur.repo) {
+        const activeShort = cur.repo.split("/")[1] || cur.repo;
+        rows.push([{ text: "📌 " + activeShort + " (অ্যাক্টিভ রিপো)", callback_data: "prepo:" + activeShort }]);
+      }
+      const list = Array.isArray(repos) ? repos : [];
+      for (let i = 0; i < list.length; i += 2) {
+        const pair = [
+          {
+            text: (list[i].private ? "🔒 " : "🌐 ") + list[i].name,
+            callback_data: "prepo:" + list[i].name,
+          },
+        ];
+        if (list[i + 1]) {
+          pair.push({
+            text: (list[i + 1].private ? "🔒 " : "🌐 ") + list[i + 1].name,
+            callback_data: "prepo:" + list[i + 1].name,
+          });
+        }
+        rows.push(pair);
+      }
+      rows.push([{ text: "🧹 বাতিল", callback_data: "prompt:clear" }]);
+
+      const agentLabels = {
+        fix: "🛠️ Problem Fix",
+        code: "💻 Coding Agent",
+        research: "🔍 Research",
+        plan: "🗺️ Planning",
+        review: "📝 Code Review",
+        pr: "🔀 Pull Request",
+        test: "🧪 Live Test",
+      };
+      await sendTelegram(
+        env,
+        chatId,
+        "এজেন্ট: " + (agentLabels[chosenAgent] || chosenAgent) + "\nএখন কোন রিপোজিটরিতে কাজ করবে সিলেক্ট করুন:",
+        { inline_keyboard: rows }
+      );
+      return;
+    }
+
+    if (data.startsWith("prepo:")) {
+      const shortName = data.slice(6);
+      const cur = await getUserState(env, chatId);
+      const combinedPrompt = (cur.draftPrompt || "").trim();
+      const chosenAgent = cur.draftAgent || "code";
+      if (!combinedPrompt) {
+        await sendTelegram(env, chatId, "⚠️ প্রম্পট ড্রাফট খালি অথবা ইতিমধ্যেই রান হয়েছে।");
+        return;
+      }
+      const fullRepo = await resolveRepo(env, shortName);
+      // Clear draft immediately to prevent double execution!
+      await setUserState(env, chatId, { repo: fullRepo, mode: chosenAgent, draftPrompt: "", draftAgent: "" });
+
+      if (["fix", "code", "pr"].includes(chosenAgent)) {
+        await runWriteAgent(env, chatId, fullRepo, combinedPrompt, chosenAgent);
+      } else if (["research", "plan", "review"].includes(chosenAgent)) {
+        await runReportAgent(env, chatId, fullRepo, combinedPrompt, chosenAgent);
+      } else if (chosenAgent === "test") {
+        await runLiveTestAgent(env, chatId, fullRepo, combinedPrompt);
+      }
+      return;
+    }
+
     if (data === "del:cancel") {
       await sendTelegram(env, chatId, "❌ ডিলিট বাতিল করা হয়েছে। কোনো ফাইল পরিবর্তন করা হয়নি।");
       return;
@@ -2154,6 +2299,27 @@ async function handleMessage(msg, env) {
     if (text === "/clear") {
       const cleared = await setUserState(env, chatId, { repo: "", mode: "" });
       await sendTelegram(env, chatId, "🧹 অ্যাক্টিভ রিপো ও মোড রিসেট করা হয়েছে।\n\n" + statusText(cleared));
+      return;
+    }
+
+    if (text === "/prompt" || text === BTN.PROMPT) {
+      await setUserState(env, chatId, { mode: "prompt_draft", draftPrompt: "", draftAgent: "" });
+      await sendTelegram(
+        env,
+        chatId,
+        [
+          "✍️ Write Prompt মোড চালু হয়েছে!",
+          "━━━━━━━━━━━━━━━━━━━━━━━━",
+          "এখন আপনার সম্পূর্ণ প্রম্পট লিখুন বা পেস্ট করুন (যত বড়ই হোক, Telegram ভেঙে পাঠালেও সব অংশ একসাথে জমা হবে)।",
+          "",
+          "লেখা শেষ হলে **✅ শেষ! এজেন্ট বাছুন** বাটনে চাপবেন — তারপর এজেন্ট ও রিপোজিটরি সিলেক্ট করলেই একবারে কাজ শুরু হবে।",
+        ].join("\n"),
+        {
+          inline_keyboard: [
+            [{ text: "🧹 বাতিল", callback_data: "prompt:clear" }],
+          ],
+        }
+      );
       return;
     }
 
@@ -2457,6 +2623,23 @@ async function handleMessage(msg, env) {
         chatId,
         "✅ নতুন রিপো তৈরি ও অ্যাক্টিভ করা হয়েছে:\n" + created.html_url,
         repoInlineActions(created.name)
+      );
+      return;
+    }
+
+    if (state.mode === "prompt_draft") {
+      const updatedPrompt = state.draftPrompt ? state.draftPrompt + "\n\n" + msg.text : msg.text;
+      await setUserState(env, chatId, { mode: "prompt_draft", draftPrompt: updatedPrompt });
+      await sendTelegram(
+        env,
+        chatId,
+        "📥 প্রম্পটের অংশ জমা হয়েছে! (মোট: " + updatedPrompt.length + " অক্ষর)\nআরও লিখতে পারেন অথবা নিচের বাটনে চাপুন:",
+        {
+          inline_keyboard: [
+            [{ text: "✅ শেষ! এজেন্ট বাছুন", callback_data: "prompt:pickagent" }],
+            [{ text: "🧹 ড্রাফট মুছুন", callback_data: "prompt:clear" }],
+          ],
+        }
       );
       return;
     }
