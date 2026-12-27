@@ -6,7 +6,7 @@
 // 2. GITHUB_TOKEN (GitHub Personal Access Token with "repo" permission)
 // 3. AI_API_KEY (Gemini API Key)
 // Optional:
-// - AI_MODEL (default: "gemini-2.5-flash")
+// - AI_MODEL (default: "gemini-3.5-flash-lite")
 // - ALLOWED_USER_IDS (comma-separated Telegram user IDs)
 
 const GH = "https://api.github.com";
@@ -295,7 +295,7 @@ function parseJsonSafe(raw) {
 }
 
 async function callGemini(env, systemPrompt, userPrompt, asJson) {
-  const model = (env.AI_MODEL || "gemini-2.5-flash").trim();
+  const model = (env.AI_MODEL || "gemini-3.5-flash-lite").trim().replace(/^models\//, "");
   const key = (env.AI_API_KEY || "").trim();
   if (!key) throw new Error("AI_API_KEY সেট করা নেই।");
 
