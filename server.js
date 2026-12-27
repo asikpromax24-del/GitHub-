@@ -12,7 +12,8 @@ const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID || "";
 const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET || "";
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || "change-this-secret-in-render";
 const AI_PROVIDER = (process.env.AI_PROVIDER || "gemini").toLowerCase();
-const AI_MODEL = process.env.AI_MODEL || "gemini-2.5-flash";
+const AI_MODEL = process.env.AI_MODEL || "gemini-3.5-flash-lite
+  ";
 const AI_API_KEY = process.env.AI_API_KEY || process.env.GEMINI_API_KEY || "";
 const AI_BASE_URL = process.env.AI_BASE_URL || "https://api.openai.com/v1";
 const DIRECT_PUSH = process.env.DIRECT_PUSH === "true";
