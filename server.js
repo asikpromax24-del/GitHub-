@@ -12,8 +12,7 @@ const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID || "";
 const GITHUB_CLIENT_SECRET = process.env.GITHUB_CLIENT_SECRET || "";
 const ENCRYPTION_KEY = process.env.ENCRYPTION_KEY || "change-this-secret-in-render";
 const AI_PROVIDER = (process.env.AI_PROVIDER || "gemini").toLowerCase();
-const AI_MODEL = process.env.AI_MODEL || "gemini-3.5-flash-lite
-  ";
+const AI_MODEL = (process.env.AI_MODEL || "gemini-3.5-flash-lite").trim();
 const AI_API_KEY = process.env.AI_API_KEY || process.env.GEMINI_API_KEY || "";
 const AI_BASE_URL = process.env.AI_BASE_URL || "https://api.openai.com/v1";
 const DIRECT_PUSH = process.env.DIRECT_PUSH === "true";
@@ -312,7 +311,7 @@ async function generateCodeWithAI(instruction, repo) {
   if (AI_PROVIDER === "gemini") {
     const url =
       "https://generativelanguage.googleapis.com/v1beta/models/" +
-      AI_MODEL +
+      AI_MODEL.replace(/^models\//, "") +
       ":generateContent?key=" +
       AI_API_KEY;
     const res = await fetch(url, {
