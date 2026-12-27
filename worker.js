@@ -1,4 +1,3 @@
-```javascript
 // Cloudflare Worker: Multi-Agent GitHub Studio (6 Specialized Agents + Inline Buttons)
 // Zero KV, Zero dependencies, Zero backticks.
 //
@@ -775,4 +774,4 @@ export default {
     return new Response("ok");
   },
 };
-```
+
