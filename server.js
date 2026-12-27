@@ -6,7 +6,7 @@ import { Hono } from "hono";
 
 // ====== Config (from Render Environment Variables) ======
 const PORT = Number(process.env.PORT || 3000);
-const PUBLIC_URL = process.env.PUBLIC_URL?.replace(/\/+$/, "");
+const PUBLIC_URL = process.env.PUBLIC_URL ? process.env.PUBLIC_URL.replace(/\/+$/, "") : "";
 const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || "";
 const TELEGRAM_WEBHOOK_SECRET = process.env.TELEGRAM_WEBHOOK_SECRET || "";
 const GITHUB_CLIENT_ID = process.env.GITHUB_CLIENT_ID || "";
@@ -66,7 +66,7 @@ async function encryptText(plainText, secret) {
   const key = await deriveKey(secret);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encrypted = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv },
+    { name: "AES-GCM", iv: iv },
     key,
     encoder.encode(plainText)
   );
@@ -74,7 +74,9 @@ async function encryptText(plainText, secret) {
 }
 
 async function decryptText(payload, secret) {
-  const [ivB64, dataB64] = payload.split(":");
+  const parts = payload.split(":");
+  const ivB64 = parts[0];
+  const dataB64 = parts[1];
   if (!ivB64 || !dataB64) throw new Error("Invalid encrypted token");
   const key = await deriveKey(secret);
   const decrypted = await crypto.subtle.decrypt(
@@ -92,12 +94,13 @@ function randomStateToken() {
 
 // ====== Telegram Helpers ======
 async function sendTelegramMessage(chatId, text) {
-  const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage`, {
+  const url = "https://api.telegram.org/bot" + TELEGRAM_BOT_TOKEN + "/sendMessage";
+  const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
       chat_id: chatId,
-      text,
+      text: text,
       disable_web_page_preview: true,
     }),
   });
@@ -109,7 +112,8 @@ async function sendTelegramMessage(chatId, text) {
 async function setTelegramWebhook(webhookUrl) {
   const body = { url: webhookUrl };
   if (TELEGRAM_WEBHOOK_SECRET) body.secret_token = TELEGRAM_WEBHOOK_SECRET;
-  const res = await fetch(`https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/setWebhook`, {
+  const url = "https://api.telegram.org/bot" + TELEGRAM_BOT_TOKEN + "/setWebhook";
+  const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
@@ -120,7 +124,7 @@ async function setTelegramWebhook(webhookUrl) {
 // ====== GitHub Helpers ======
 function ghHeaders(token) {
   return {
-    Authorization: `Bearer ${token}`,
+    Authorization: "Bearer " + token,
     Accept: "application/vnd.github+json",
     "User-Agent": "github-telegram-gemini-agent",
     "X-GitHub-Api-Version": "2022-11-28",
@@ -134,7 +138,7 @@ async function exchangeCodeForToken(code, redirectUri) {
     body: JSON.stringify({
       client_id: GITHUB_CLIENT_ID,
       client_secret: GITHUB_CLIENT_SECRET,
-      code,
+      code: code,
       redirect_uri: redirectUri,
     }),
   });
@@ -146,42 +150,48 @@ async function exchangeCodeForToken(code, redirectUri) {
 }
 
 async function getGitHubUser(token) {
-  const res = await fetch(`${GITHUB_API}/user`, { headers: ghHeaders(token) });
-  if (!res.ok) throw new Error(`Failed to fetch GitHub user: ${res.status}`);
+  const res = await fetch(GITHUB_API + "/user", { headers: ghHeaders(token) });
+  if (!res.ok) throw new Error("Failed to fetch GitHub user: " + res.status);
   return res.json();
 }
 
 async function getDefaultBranch(token, repo) {
-  const res = await fetch(`${GITHUB_API}/repos/${repo}`, { headers: ghHeaders(token) });
-  if (!res.ok) throw new Error(`Repository not accessible (${repo}): ${res.status}`);
+  const res = await fetch(GITHUB_API + "/repos/" + repo, { headers: ghHeaders(token) });
+  if (!res.ok) throw new Error("Repository not accessible (" + repo + "): " + res.status);
   const data = await res.json();
   return data.default_branch;
 }
 
 async function createBranch(token, repo, baseBranch, newBranch) {
-  const refRes = await fetch(
-    `${GITHUB_API}/repos/${repo}/git/ref/heads/${encodeURIComponent(baseBranch)}`,
-    { headers: ghHeaders(token) }
-  );
-  if (!refRes.ok) throw new Error(`Branch not found (${baseBranch}): ${refRes.status}`);
+  const refUrl =
+    GITHUB_API + "/repos/" + repo + "/git/ref/heads/" + encodeURIComponent(baseBranch);
+  const refRes = await fetch(refUrl, { headers: ghHeaders(token) });
+  if (!refRes.ok) throw new Error("Branch not found (" + baseBranch + "): " + refRes.status);
   const refData = await refRes.json();
 
-  const res = await fetch(`${GITHUB_API}/repos/${repo}/git/refs`, {
+  const res = await fetch(GITHUB_API + "/repos/" + repo + "/git/refs", {
     method: "POST",
-    headers: { ...ghHeaders(token), "Content-Type": "application/json" },
-    body: JSON.stringify({ ref: `refs/heads/${newBranch}`, sha: refData.object.sha }),
+    headers: Object.assign({}, ghHeaders(token), { "Content-Type": "application/json" }),
+    body: JSON.stringify({ ref: "refs/heads/" + newBranch, sha: refData.object.sha }),
   });
-  if (!res.ok) throw new Error(`Failed to create branch: ${res.status} ${await res.text()}`);
+  if (!res.ok) {
+    throw new Error("Failed to create branch: " + res.status + " " + (await res.text()));
+  }
 }
 
 async function getExistingFileSha(token, repo, filePath, branch) {
   const cleanPath = filePath.replace(/^\/+/, "");
-  const res = await fetch(
-    `${GITHUB_API}/repos/${repo}/contents/${cleanPath}?ref=${encodeURIComponent(branch)}`,
-    { headers: ghHeaders(token) }
-  );
+  const url =
+    GITHUB_API +
+    "/repos/" +
+    repo +
+    "/contents/" +
+    cleanPath +
+    "?ref=" +
+    encodeURIComponent(branch);
+  const res = await fetch(url, { headers: ghHeaders(token) });
   if (res.status === 404) return undefined;
-  if (!res.ok) throw new Error(`Failed checking file ${cleanPath}: ${res.status}`);
+  if (!res.ok) throw new Error("Failed checking file " + cleanPath + ": " + res.status);
   const data = await res.json();
   return data.sha;
 }
@@ -190,29 +200,35 @@ async function upsertFile({ token, repo, filePath, content, message, branch }) {
   const cleanPath = filePath.replace(/^\/+/, "");
   const sha = await getExistingFileSha(token, repo, cleanPath, branch);
   const body = {
-    message,
+    message: message,
     content: Buffer.from(content, "utf8").toString("base64"),
-    branch,
+    branch: branch,
   };
   if (sha) body.sha = sha;
 
-  const res = await fetch(`${GITHUB_API}/repos/${repo}/contents/${cleanPath}`, {
+  const url = GITHUB_API + "/repos/" + repo + "/contents/" + cleanPath;
+  const res = await fetch(url, {
     method: "PUT",
-    headers: { ...ghHeaders(token), "Content-Type": "application/json" },
+    headers: Object.assign({}, ghHeaders(token), { "Content-Type": "application/json" }),
     body: JSON.stringify(body),
   });
-  if (!res.ok) throw new Error(`Failed to commit ${cleanPath}: ${res.status} ${await res.text()}`);
+  if (!res.ok) {
+    throw new Error("Failed to commit " + cleanPath + ": " + res.status + " " + (await res.text()));
+  }
   const data = await res.json();
   return { htmlUrl: data.content.html_url, commitSha: data.commit.sha };
 }
 
 async function createPullRequest({ token, repo, head, base, title, body }) {
-  const res = await fetch(`${GITHUB_API}/repos/${repo}/pulls`, {
+  const url = GITHUB_API + "/repos/" + repo + "/pulls";
+  const res = await fetch(url, {
     method: "POST",
-    headers: { ...ghHeaders(token), "Content-Type": "application/json" },
-    body: JSON.stringify({ title, head, base, body }),
+    headers: Object.assign({}, ghHeaders(token), { "Content-Type": "application/json" }),
+    body: JSON.stringify({ title: title, head: head, base: base, body: body }),
   });
-  if (!res.ok) throw new Error(`Failed to open PR: ${res.status} ${await res.text()}`);
+  if (!res.ok) {
+    throw new Error("Failed to open PR: " + res.status + " " + (await res.text()));
+  }
   const data = await res.json();
   return data.html_url;
 }
@@ -224,54 +240,58 @@ async function pushFileChange({ session, filePath, content, commitMessage, summa
 
   if (DIRECT_PUSH) {
     const result = await upsertFile({
-      token,
-      repo,
-      filePath,
-      content,
+      token: token,
+      repo: repo,
+      filePath: filePath,
+      content: content,
       message: commitMessage,
       branch: defaultBranch,
     });
     return { url: result.htmlUrl, mode: "direct", branch: defaultBranch };
   }
 
-  const branchName = `ai-agent/${Date.now()}`;
+  const branchName = "ai-agent/" + Date.now();
   await createBranch(token, repo, defaultBranch, branchName);
   await upsertFile({
-    token,
-    repo,
-    filePath,
-    content,
+    token: token,
+    repo: repo,
+    filePath: filePath,
+    content: content,
     message: commitMessage,
     branch: branchName,
   });
   const prUrl = await createPullRequest({
-    token,
-    repo,
+    token: token,
+    repo: repo,
     head: branchName,
     base: defaultBranch,
     title: commitMessage,
-    body: summary || `Automated commit via Telegram Gemini Agent for \`${filePath}\`.`,
+    body: summary || "Automated commit via Telegram Gemini Agent for " + filePath + ".",
   });
   return { url: prUrl, mode: "pr", branch: branchName };
 }
 
 // ====== Gemini / AI Coding Agent ======
-const SYSTEM_PROMPT = `You are a coding agent that creates or updates one file in a GitHub repository.
-Respond ONLY with valid JSON matching this schema (no markdown fences, no extra prose):
-{
-  "path": "relative/path/to/file.ext",
-  "content": "full file content",
-  "commitMessage": "short conventional commit message",
-  "summary": "1-sentence summary of the change"
-}`;
+const SYSTEM_PROMPT = [
+  "You are a coding agent that creates or updates one file in a GitHub repository.",
+  "Respond ONLY with valid JSON matching this schema (no markdown fences, no extra prose):",
+  "{",
+  '  "path": "relative/path/to/file.ext",',
+  '  "content": "full file content",',
+  '  "commitMessage": "short conventional commit message",',
+  '  "summary": "1-sentence summary of the change"',
+  "}",
+].join("\n");
 
 function parseJsonChange(raw) {
-  const cleaned = raw
-    .trim()
-    .replace(/^```(?:json)?\s*/i, "")
-    .replace(/\s*```$/, "")
-    .trim();
-  const parsed = JSON.parse(cleaned);
+  let cleaned = raw.trim();
+  const fence = String.fromCharCode(96, 96, 96);
+  if (cleaned.startsWith(fence)) {
+    const firstNewline = cleaned.indexOf("\n");
+    if (firstNewline !== -1) cleaned = cleaned.slice(firstNewline + 1);
+    if (cleaned.endsWith(fence)) cleaned = cleaned.slice(0, -3);
+  }
+  const parsed = JSON.parse(cleaned.trim());
   if (!parsed.path || typeof parsed.content !== "string" || !parsed.commitMessage) {
     throw new Error("AI response missing required fields: path, content, commitMessage");
   }
@@ -287,10 +307,14 @@ async function generateCodeWithAI(instruction, repo) {
   if (!AI_API_KEY) {
     throw new Error("AI_API_KEY (বা GEMINI_API_KEY) Render-এর Environment ট্যাবে সেট করা নেই।");
   }
-  const userPrompt = `Target repository: ${repo}\nTask:\n${instruction}`;
+  const userPrompt = "Target repository: " + repo + "\nTask:\n" + instruction;
 
   if (AI_PROVIDER === "gemini") {
-    const url = `https://generativelanguage.googleapis.com/v1beta/models/${AI_MODEL}:generateContent?key=${AI_API_KEY}`;
+    const url =
+      "https://generativelanguage.googleapis.com/v1beta/models/" +
+      AI_MODEL +
+      ":generateContent?key=" +
+      AI_API_KEY;
     const res = await fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -300,18 +324,24 @@ async function generateCodeWithAI(instruction, repo) {
         generationConfig: { responseMimeType: "application/json" },
       }),
     });
-    if (!res.ok) throw new Error(`Gemini API error: ${res.status} ${await res.text()}`);
+    if (!res.ok) throw new Error("Gemini API error: " + res.status + " " + (await res.text()));
     const data = await res.json();
-    const text = data.candidates?.[0]?.content?.parts?.[0]?.text;
+    const text =
+      data.candidates &&
+      data.candidates[0] &&
+      data.candidates[0].content &&
+      data.candidates[0].content.parts &&
+      data.candidates[0].content.parts[0] &&
+      data.candidates[0].content.parts[0].text;
     if (!text) throw new Error("Gemini returned empty response");
     return parseJsonChange(text);
   }
 
   const baseUrl = AI_BASE_URL.replace(/\/+$/, "");
-  const res = await fetch(`${baseUrl}/chat/completions`, {
+  const res = await fetch(baseUrl + "/chat/completions", {
     method: "POST",
     headers: {
-      Authorization: `Bearer ${AI_API_KEY}`,
+      Authorization: "Bearer " + AI_API_KEY,
       "Content-Type": "application/json",
     },
     body: JSON.stringify({
@@ -323,9 +353,13 @@ async function generateCodeWithAI(instruction, repo) {
       response_format: { type: "json_object" },
     }),
   });
-  if (!res.ok) throw new Error(`AI API error: ${res.status} ${await res.text()}`);
+  if (!res.ok) throw new Error("AI API error: " + res.status + " " + (await res.text()));
   const data = await res.json();
-  const text = data.choices?.[0]?.message?.content;
+  const text =
+    data.choices &&
+    data.choices[0] &&
+    data.choices[0].message &&
+    data.choices[0].message.content;
   if (!text) throw new Error("AI provider returned empty response");
   return parseJsonChange(text);
 }
@@ -337,7 +371,7 @@ function getBaseUrl(requestUrl) {
   if (PUBLIC_URL) return PUBLIC_URL;
   const u = new URL(requestUrl);
   const proto = u.hostname === "localhost" || u.hostname === "127.0.0.1" ? u.protocol : "https:";
-  return `${proto}//${u.host}`;
+  return proto + "//" + u.host;
 }
 
 app.get("/", (c) => {
@@ -354,9 +388,9 @@ app.get("/setup-webhook", async (c) => {
   if (!TELEGRAM_BOT_TOKEN) {
     return c.json({ ok: false, error: "TELEGRAM_BOT_TOKEN is missing" }, 400);
   }
-  const webhookUrl = `${getBaseUrl(c.req.url)}/webhook/telegram`;
+  const webhookUrl = getBaseUrl(c.req.url) + "/webhook/telegram";
   const result = await setTelegramWebhook(webhookUrl);
-  return c.json({ webhookUrl, ...result });
+  return c.json(Object.assign({ webhookUrl: webhookUrl }, result));
 });
 
 app.get("/auth/github", (c) => {
@@ -365,7 +399,7 @@ app.get("/auth/github", (c) => {
   const state = randomStateToken();
   oauthStates.set(state, { telegramId: Number(tg), expiresAt: Date.now() + 10 * 60 * 1000 });
 
-  const redirectUri = `${getBaseUrl(c.req.url)}/auth/github/callback`;
+  const redirectUri = getBaseUrl(c.req.url) + "/auth/github/callback";
   const authUrl = new URL("https://github.com/login/oauth/authorize");
   authUrl.searchParams.set("client_id", GITHUB_CLIENT_ID);
   authUrl.searchParams.set("redirect_uri", redirectUri);
@@ -387,31 +421,35 @@ app.get("/auth/github/callback", async (c) => {
   }
 
   const telegramId = entry.telegramId;
-  const redirectUri = `${getBaseUrl(c.req.url)}/auth/github/callback`;
+  const redirectUri = getBaseUrl(c.req.url) + "/auth/github/callback";
   const token = await exchangeCodeForToken(code, redirectUri);
   const ghUser = await getGitHubUser(token);
   const encryptedToken = await encryptText(token, ENCRYPTION_KEY);
 
   const existing = sessions.get(telegramId);
   sessions.set(telegramId, {
-    telegramId,
+    telegramId: telegramId,
     githubLogin: ghUser.login,
-    encryptedToken,
-    defaultRepo: existing?.defaultRepo,
+    encryptedToken: encryptedToken,
+    defaultRepo: existing ? existing.defaultRepo : undefined,
     connectedAt: new Date().toISOString(),
   });
   saveSessions();
 
   sendTelegramMessage(
     telegramId,
-    `✅ GitHub কানেক্ট হয়েছে (@${ghUser.login})!\n\nএখন রিপোজিটরি সেট করুন:\n/repo owner/repo-name`
+    "GitHub কানেক্ট হয়েছে (@" +
+      ghUser.login +
+      ")!\n\nএখন রিপোজিটরি সেট করুন:\n/repo owner/repo-name"
   ).catch(console.error);
 
   return c.html(
-    `<!doctype html><html lang="bn"><body style="font-family:sans-serif;text-align:center;padding:40px;">
-      <h2>✅ GitHub সফলভাবে কানেক্ট হয়েছে (@${ghUser.login})</h2>
-      <p>এই ট্যাবটি বন্ধ করে Telegram-এ ফিরে যান।</p>
-    </body></html>`
+    '<!doctype html><html lang="bn"><body style="font-family:sans-serif;text-align:center;padding:40px;">' +
+      "<h2>GitHub সফলভাবে কানেক্ট হয়েছে (@" +
+      ghUser.login +
+      ")</h2>" +
+      "<p>এই ট্যাবটি বন্ধ করে Telegram-এ ফিরে যান।</p>" +
+      "</body></html>"
   );
 });
 
@@ -423,7 +461,7 @@ app.post("/webhook/telegram", async (c) => {
 
   const update = await c.req.json();
   const msg = update.message;
-  if (!msg?.text || !msg.from) return c.json({ ok: true });
+  if (!msg || !msg.text || !msg.from) return c.json({ ok: true });
 
   const chatId = msg.chat.id;
   const telegramId = msg.from.id;
@@ -442,7 +480,7 @@ app.post("/webhook/telegram", async (c) => {
             "/repo owner/repo — কাজের রিপোজিটরি সেট করুন",
             "/status — কানেকশন স্ট্যাটাস দেখুন",
             "/agent <নির্দেশনা> — Gemini দিয়ে কোড লিখে পুশ/PR করুন",
-            "/write <path>\\n<code> — সরাসরি একটি ফাইল পুশ করুন",
+            "/write <path>\n<code> — সরাসরি একটি ফাইল পুশ করুন",
             "/disconnect — GitHub কানেকশন সরান",
           ].join("\n")
         );
@@ -452,7 +490,7 @@ app.post("/webhook/telegram", async (c) => {
       if (text.startsWith("/connect")) {
         await sendTelegramMessage(
           chatId,
-          `GitHub কানেক্ট করতে নিচের লিংকে ক্লিক করুন:\n${baseUrl}/auth/github?tg=${telegramId}`
+          "GitHub কানেক্ট করতে নিচের লিংকে ক্লিক করুন:\n" + baseUrl + "/auth/github?tg=" + telegramId
         );
         return;
       }
@@ -474,10 +512,10 @@ app.post("/webhook/telegram", async (c) => {
         await sendTelegramMessage(
           chatId,
           [
-            `GitHub: @${session.githubLogin}`,
-            `Active Repo: ${session.defaultRepo || "সেট করা হয়নি (/repo owner/repo)"}`,
-            `Mode: ${DIRECT_PUSH ? "Direct Push" : "Branch + Pull Request"}`,
-            `AI Model: ${AI_PROVIDER} (${AI_MODEL})`,
+            "GitHub: @" + session.githubLogin,
+            "Active Repo: " + (session.defaultRepo || "সেট করা হয়নি (/repo owner/repo)"),
+            "Mode: " + (DIRECT_PUSH ? "Direct Push" : "Branch + Pull Request"),
+            "AI Model: " + AI_PROVIDER + " (" + AI_MODEL + ")",
           ].join("\n")
         );
         return;
@@ -493,7 +531,7 @@ app.post("/webhook/telegram", async (c) => {
         await getDefaultBranch(token, repoArg);
         session.defaultRepo = repoArg;
         saveSessions();
-        await sendTelegramMessage(chatId, `✅ ডিফল্ট রিপোজিটরি সেট হয়েছে: ${repoArg}`);
+        await sendTelegramMessage(chatId, "✅ ডিফল্ট রিপোজিটরি সেট হয়েছে: " + repoArg);
         return;
       }
 
@@ -512,14 +550,15 @@ app.post("/webhook/telegram", async (c) => {
         const filePath = body.slice(0, idx).trim();
         const fileContent = body.slice(idx + 1);
         const res = await pushFileChange({
-          session,
-          filePath,
+          session: session,
+          filePath: filePath,
           content: fileContent,
-          commitMessage: `feat: update ${filePath} via Telegram bot`,
+          commitMessage: "feat: update " + filePath + " via Telegram bot",
         });
+        const modeText = res.mode === "direct" ? "Direct Push" : "PR তৈরি";
         await sendTelegramMessage(
           chatId,
-          `✅ সফল (${res.mode === "direct" ? "Direct Push" : "PR তৈরি"} — ${res.branch})\n${res.url}`
+          "✅ সফল (" + modeText + " — " + res.branch + ")\n" + res.url
         );
         return;
       }
@@ -533,7 +572,7 @@ app.post("/webhook/telegram", async (c) => {
         await sendTelegramMessage(chatId, "⏳ Gemini কোড লিখছে এবং GitHub-এ পুশ করছে...");
         const change = await generateCodeWithAI(instruction, session.defaultRepo);
         const res = await pushFileChange({
-          session,
+          session: session,
           filePath: change.path,
           content: change.content,
           commitMessage: change.commitMessage,
@@ -543,10 +582,10 @@ app.post("/webhook/telegram", async (c) => {
           chatId,
           [
             "✅ সম্পন্ন!",
-            `ফাইল: ${change.path}`,
-            `কমিট: ${change.commitMessage}`,
-            `ব্রাঞ্চ: ${res.branch}`,
-            `লিংক: ${res.url}`,
+            "ফাইল: " + change.path,
+            "কমিট: " + change.commitMessage,
+            "ব্রাঞ্চ: " + res.branch,
+            "লিংক: " + res.url,
           ].join("\n")
         );
         return;
@@ -556,7 +595,7 @@ app.post("/webhook/telegram", async (c) => {
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       console.error("Bot error:", message);
-      await sendTelegramMessage(chatId, `❌ ত্রুটি: ${message}`);
+      await sendTelegramMessage(chatId, "❌ ত্রুটি: " + message);
     }
   })();
 
@@ -564,6 +603,6 @@ app.post("/webhook/telegram", async (c) => {
 });
 
 serve({ fetch: app.fetch, port: PORT, hostname: "0.0.0.0" }, (info) => {
-  console.log(`Server listening on http://0.0.0.0:${info.port}`);
+  console.log("Server listening on http://0.0.0.0:" + info.port);
 });
 ```
